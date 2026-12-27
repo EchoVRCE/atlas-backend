@@ -1,0 +1,86 @@
+{
+  "_description": "Synthetic test cases modeled on production patterns observed 2026-04-09",
+  "_note": "All IDs and IPs are synthetic. Relationships and signal patterns match real production cases.",
+  "_affected_users_total_observed": 3203,
+
+  "false_positives": [
+    {
+      "case": "tmobile_cgnat",
+      "description": "T-Mobile CGNAT (AS21928). Two unrelated users linked by shared T-Mobile IP + commodity Quest 2 profile + unknown HMD serial.",
+      "user_a": "00000004-0000-4000-8000-000000000004",
+      "user_b": "00000001-0000-4000-8000-000000000001",
+      "match_count": 2520,
+      "shared_items": ["198.51.100.132", "Meta Quest 2::WIFI::::Unknown::3::8::0::0", "unknown"],
+      "asn": 21928,
+      "asn_name": "T-MOBILE-AS21928",
+      "expected_after_fix": "link_broken",
+      "reason": "All shared items are weak signals: CGNAT IP (T-Mobile AS21928), commodity Quest 2 profile, unknown HMD serial"
+    },
+    {
+      "case": "ip_only",
+      "description": "Two users linked solely by a shared AT&T IP address. No other signals.",
+      "user_a": "00000005-0000-4000-8000-000000000005",
+      "user_b": "00000006-0000-4000-8000-000000000006",
+      "match_count": 1,
+      "shared_items": ["203.0.113.60"],
+      "asn": 7018,
+      "asn_name": "ATT-INTERNET4",
+      "expected_after_fix": "link_broken",
+      "reason": "Single shared IP on AT&T. Even if not flagged as CGNAT ASN, this is an IP-only link with no corroborating signals."
+    },
+    {
+      "case": "german_isp_dynamic_ip",
+      "description": "Vodafone Germany (AS3209). Two users sharing many IPs from dynamic IP pool + commodity Quest 2 profile + unknown HMD.",
+      "user_a": "00000007-0000-4000-8000-000000000007",
+      "user_b": "00000003-0000-4000-8000-000000000003",
+      "match_count": 40426,
+      "shared_items_non_ip": ["Meta Quest 2::WIFI::::Unknown::3::8::0::0", "unknown"],
+      "shared_ip_count": 83,
+      "ip_ranges": ["95.90.252.0/22", "95.91.224.0/19"],
+      "asn": 3209,
+      "asn_name": "VODANET (Vodafone Germany)",
+      "expected_after_fix": "link_broken",
+      "reason": "All IPs are from Vodafone dynamic pool. Commodity Quest 2 profile and unknown HMD serial are weak signals. Needs AS3209 added to CGNAT ASN list."
+    },
+    {
+      "case": "quest3_commodity_profile_only",
+      "description": "Two unrelated users who share IP + Quest 3 profile + unknown HMD but NOT the same XPID.",
+      "user_a": "00000008-0000-4000-8000-000000000008",
+      "user_b": "00000009-0000-4000-8000-000000000009",
+      "match_count": 9,
+      "shared_items": ["203.0.113.152", "Meta Quest 3::WIFI::::Unknown::3::6::0::0", "unknown"],
+      "asn": 7018,
+      "asn_name": "ATT-INTERNET4",
+      "expected_after_fix": "link_broken",
+      "reason": "Shared AT&T IP + commodity Quest 3 profile + unknown HMD. No XPID match. All weak signals."
+    }
+  ],
+
+  "true_positives": [
+    {
+      "case": "real_alt_shared_xpid",
+      "description": "Multi-account cluster. All accounts share the same XPID — same physical Quest device, same person creating many accounts.",
+      "user_a": "00000010-0000-4000-8000-000000000010",
+      "user_b": "00000002-0000-4000-8000-000000000002",
+      "match_count": 1,
+      "shared_items": ["203.0.113.152", "Meta Quest 3::WIFI::::Unknown::3::6::0::0", "OVR-ORG-1000000000000001", "unknown"],
+      "asn": 7018,
+      "asn_name": "ATT-INTERNET4",
+      "expected_after_fix": "link_preserved",
+      "reason": "Shares XPID (strong signal) — same physical device. IP and profile are also shared but the XPID alone is sufficient to maintain the link."
+    }
+  ],
+
+  "asn_reference": {
+    "14593": {"name": "SPACEX-STARLINK", "country": "US", "is_cgnat": true},
+    "21928": {"name": "T-MOBILE-AS21928", "country": "US", "is_cgnat": true},
+    "7018":  {"name": "ATT-INTERNET4", "country": "US", "is_cgnat": "partial — mobile CGNAT, residential is not"},
+    "3209":  {"name": "VODANET (Vodafone Germany)", "country": "DE", "is_cgnat": "dynamic IP pool, functionally similar"}
+  },
+
+  "commodity_profiles": {
+    "quest_2": "Meta Quest 2::WIFI::::Unknown::3::8::0::0",
+    "quest_3": "Meta Quest 3::WIFI::::Unknown::3::6::0::0",
+    "quest_3s": "Meta Quest 3S::WIFI::::Unknown::3::6::0::0"
+  }
+}

@@ -1,0 +1,12 @@
+Atlas, the backend of the EchoVRCE community's Echo VR service
+
+This is a modified version of Nakama (https://github.com/heroiclabs/nakama), Copyright The Nakama Authors, taken
+through the fork EchoTools/nakama (https://github.com/EchoTools/nakama) at commit
+a17f0c0e5ff5505c1bab06c71faa917157863848. EchoVRCE modified it from there on.
+
+It is licensed under the Apache License, Version 2.0: see the file LICENSE.
+
+Files changed by EchoVRCE are the files that differ from that commit. To list them, in a clone of this repository:
+
+    git fetch https://github.com/EchoTools/nakama.git a17f0c0e5ff5505c1bab06c71faa917157863848
+    git diff --name-status FETCH_HEAD HEAD

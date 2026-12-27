@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Guild Assets</title>
+  <meta name="description" content="Manage your guild's Echo VR cosmetics and lobby posters.">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="app.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./">
+      <img src="icon.svg" alt="" width="28" height="28">
+      <span>Guild Assets</span>
+    </a>
+    <div class="who" id="who" hidden>
+      <img id="who-avatar" alt="" width="32" height="32">
+      <span id="who-name"></span>
+      <button class="btn ghost small" id="logout">Sign out</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <!-- Signed out -->
+  <main id="signin" class="signin" hidden>
+    <section class="hero">
+      <p class="eyebrow">Echo VR · Atlas</p>
+      <h1>Your guild's cosmetics and lobby posters, streamed to every player.</h1>
+      <p class="lede">Upload a PNG and Atlas converts it to Echo VR textures for PC and Quest, signs it into your guild's
+        CDN index, and EVR-Runtime loads it in game. Share what you make with other guilds.</p>
+      <a class="btn discord" href="auth/login">
+        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M20.3 4.4A19.7 19.7 0 0 0 15.4 3l-.6 1.3a18.3 18.3 0 0 0-5.6 0L8.6 3a19.6 19.6 0 0 0-4.9 1.5C.6 9.1-.3 13.7.1 18.2a19.8 19.8 0 0 0 6 3l1.3-2a12.8 12.8 0 0 1-2-1l.5-.4a14.1 14.1 0 0 0 12.2 0l.5.4c-.6.4-1.3.7-2 1l1.3 2a19.7 19.7 0 0 0 6-3c.5-5.2-.8-9.7-3.6-13.8ZM8 15.4c-1.2 0-2.2-1.1-2.2-2.4S6.8 10.6 8 10.6s2.2 1.1 2.2 2.4-1 2.4-2.2 2.4Zm8 0c-1.2 0-2.2-1.1-2.2-2.4s1-2.4 2.2-2.4 2.2 1.1 2.2 2.4-1 2.4-2.2 2.4Z"/></svg>
+        Sign in with Discord
+      </a>
+      <p class="fine">You need the <strong>Asset Manager</strong> role in a guild's Discord server (or to own it) to
+        manage its assets.</p>
+    </section>
+    <section class="steps">
+      <div class="step"><span>1</span><h3>Upload</h3><p>A PNG for the item and its thumbnail. Tints and emissives are just colours.</p></div>
+      <div class="step"><span>2</span><h3>Convert &amp; sign</h3><p>DDS for PC, ASTC 8×8 for Quest, signed into your guild's index.</p></div>
+      <div class="step"><span>3</span><h3>In game</h3><p>Players with EVR-Runtime see it from their next boot. You choose who owns it.</p></div>
+    </section>
+  </main>
+
+  <!-- Signed in -->
+  <div id="app" class="app" hidden>
+    <nav class="guilds" id="guilds" aria-label="Your guilds"></nav>
+    <main class="workspace">
+      <div id="no-guilds" class="empty" hidden>
+        <h2>No guilds to manage yet</h2>
+        <p>Ask a guild's admins for the <strong>Asset Manager</strong> role in its Discord server, then reload.</p>
+      </div>
+      <div id="guild" hidden>
+        <div class="guild-head">
+          <img id="guild-icon" alt="" width="56" height="56">
+          <div>
+            <h1 id="guild-name"></h1>
+            <p class="muted" id="guild-why"></p>
+          </div>
+        </div>
+        <div class="tabs" role="tablist">
+          <button role="tab" data-tab="cosmetics" aria-selected="true">Cosmetics</button>
+          <button role="tab" data-tab="poster" aria-selected="false">Lobby poster</button>
+          <button role="tab" data-tab="stock" aria-selected="false">All cosmetics</button>
+          <button role="tab" data-tab="catalog" aria-selected="false">Shared catalog</button>
+          <button role="tab" data-tab="index" aria-selected="false">Signed index</button>
+        </div>
+
+        <section class="tab" id="tab-cosmetics">
+          <div class="section-head">
+            <div>
+              <h2>Cosmetics</h2>
+              <p class="muted">New catalog items for this guild's players, plus the ones you added from other guilds.</p>
+            </div>
+            <button class="btn primary" id="new-cosmetic">+ New cosmetic</button>
+          </div>
+          <div class="grid" id="cosmetics"></div>
+        </section>
+
+        <section class="tab" id="tab-poster" hidden>
+          <div class="section-head">
+            <div>
+              <h2>Lobby poster</h2>
+              <p class="muted">Shown on the social lobby's poster to players whose active guild is this one. 2048 × 1024; your PNG is cropped to fit.</p>
+            </div>
+          </div>
+          <div class="poster-layout">
+            <div>
+              <div class="poster-frame" id="poster-current"><span class="muted">Stock poster (no guild poster yet)</span></div>
+              <p class="muted small" id="poster-meta"></p>
+            </div>
+            <form id="poster-form" class="card form">
+              <h3>Set a new poster</h3>
+              <label class="drop" id="poster-drop">
+                <input type="file" accept="image/png" id="poster-file" hidden>
+                <span class="drop-text">Drop a PNG here or <u>browse</u></span>
+                <img class="drop-preview wide" alt="" hidden>
+              </label>
+              <label>Title <input type="text" id="poster-title" maxlength="128" placeholder="Season kickoff"></label>
+              <label>Description <textarea id="poster-desc" maxlength="2048" rows="2" placeholder="Optional"></textarea></label>
+              <label class="check"><input type="checkbox" id="poster-shared"> Share with other guilds</label>
+              <div class="progress" hidden><div></div></div>
+              <button class="btn primary" type="submit">Upload poster</button>
+            </form>
+          </div>
+        </section>
+
+        <section class="tab" id="tab-stock" hidden>
+          <div class="section-head">
+            <div>
+              <h2>All cosmetics</h2>
+              <p class="muted">Every item the game ships. Give one to a member and they own it in every guild.</p>
+            </div>
+          </div>
+          <div class="filters">
+            <input type="search" id="stock-filter" placeholder="Search by name">
+            <select id="stock-kind" aria-label="Kind"><option value="">All kinds</option></select>
+            <select id="stock-rarity" aria-label="Rarity"><option value="">All rarities</option></select>
+            <label class="check"><input type="checkbox" id="stock-givable"> Givable only</label>
+            <span class="muted small" id="stock-count"></span>
+          </div>
+          <div class="grid stock" id="stock"></div>
+          <div class="more"><button class="btn ghost" id="stock-more" hidden>Show more</button></div>
+        </section>
+
+        <section class="tab" id="tab-catalog" hidden>
+          <div class="section-head">
+            <div>
+              <h2>Shared catalog</h2>
+              <p class="muted">Assets other guilds published. Add one and it joins your guild's index.</p>
+            </div>
+            <input type="search" id="catalog-filter" placeholder="Filter by name or guild">
+          </div>
+          <div class="grid" id="catalog"></div>
+        </section>
+
+        <section class="tab" id="tab-index" hidden>
+          <div class="section-head">
+            <div>
+              <h2>Signed index</h2>
+              <p class="muted">Exactly what EVR-Runtime downloads for this guild, checked against Atlas's public key.</p>
+            </div>
+            <button class="btn ghost" id="index-refresh">Refresh</button>
+          </div>
+          <div id="index-summary" class="index-summary"></div>
+          <div class="table-wrap"><table class="table" id="index-table">
+            <thead><tr><th>Asset</th><th>Kind</th><th>Platform</th><th>Part</th><th>Name</th><th class="num">Size</th></tr></thead>
+            <tbody></tbody>
+          </table></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- New cosmetic -->
+  <dialog id="cosmetic-dialog" class="dialog">
+    <form id="cosmetic-form" class="form">
+      <div class="dialog-head">
+        <h2>New cosmetic</h2>
+        <button class="btn ghost small" type="button" data-close aria-label="Close">✕</button>
+      </div>
+      <div class="segmented" id="kind-picker" role="radiogroup" aria-label="Kind"></div>
+      <div class="form-cols">
+        <div class="col">
+          <label>Name <span class="count" data-for="c-name"></span>
+            <input type="text" id="c-name" maxlength="63" required placeholder="Midnight Fox"></label>
+          <label>Description <span class="count" data-for="c-desc"></span>
+            <input type="text" id="c-desc" maxlength="63" placeholder="Optional"></label>
+          <fieldset>
+            <legend>Rarity</legend>
+            <div class="rarities" id="rarity-picker"></div>
+          </fieldset>
+          <div id="colors-block" hidden>
+            <fieldset>
+              <legend id="colors-legend">Colours</legend>
+              <div class="colors" id="colors"></div>
+              <button type="button" class="btn ghost small" id="add-color">+ Colour</button>
+            </fieldset>
+          </div>
+          <label class="check"><input type="checkbox" id="c-shared"> Share with other guilds</label>
+          <label class="check" title="Every player owns it: no need to give it out"><input type="checkbox" id="c-everyone"> <span>Everyone has it <span class="muted">· no need to give it out</span></span></label>
+        </div>
+        <div class="col">
+          <div id="art-block">
+            <span class="label">Item PNG <span class="muted" id="art-hint"></span></span>
+            <label class="drop" id="art-drop">
+              <input type="file" accept="image/png" id="art-file" hidden>
+              <span class="drop-text">Drop the item's PNG or <u>browse</u></span>
+              <img class="drop-preview" alt="" hidden>
+            </label>
+          </div>
+          <span class="label">Thumbnail PNG <span class="muted" id="thumb-hint"></span></span>
+          <label class="drop small" id="thumb-drop">
+            <input type="file" accept="image/png" id="thumb-file" hidden>
+            <span class="drop-text">Booth icon, square (128 × 128)</span>
+            <img class="drop-preview" alt="" hidden>
+          </label>
+        </div>
+      </div>
+      <div class="progress" hidden><div></div></div>
+      <p class="form-error" id="cosmetic-error" hidden></p>
+      <div class="dialog-foot">
+        <button class="btn ghost" type="button" data-close>Cancel</button>
+        <button class="btn primary" id="cosmetic-submit" type="submit">Create &amp; sign</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Owners -->
+  <dialog id="owners-dialog" class="dialog narrow">
+    <div class="form">
+      <div class="dialog-head">
+        <h2>Who owns <span id="owners-item"></span></h2>
+        <button class="btn ghost small" type="button" data-close aria-label="Close">✕</button>
+      </div>
+      <p class="muted">Owners can equip it in the customization booth. Ownership is per player, in every guild that has the item.</p>
+      <input type="search" id="owners-search" placeholder="Search this guild's members">
+      <ul class="people" id="owners-results"></ul>
+      <h3>Owners in this guild</h3>
+      <ul class="people" id="owners-list"></ul>
+    </div>
+  </dialog>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+</body>
+</html>

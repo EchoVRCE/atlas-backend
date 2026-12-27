@@ -1,0 +1,44 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/heroiclabs/nakama-common/api"
+	"github.com/heroiclabs/nakama-common/runtime"
+)
+
+type EventEnvelopeMatchData struct {
+	MatchID MatchID         `json:"match_uuid"`
+	Payload json.RawMessage `json:"data"`
+}
+
+func NewEventEnvelopeMatchData(matchID MatchID, payload any) (*EventEnvelopeMatchData, error) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal match data: %w", err)
+	}
+	return &EventEnvelopeMatchData{
+		MatchID: matchID,
+		Payload: data,
+	}, nil
+}
+
+func (m *EventEnvelopeMatchData) MarshalEvent() (*api.Event, error) {
+	return &api.Event{
+		Name: EventMatchData,
+		Properties: map[string]string{
+			"match_id": m.MatchID.String(),
+			"payload":  string(m.Payload),
+		},
+		External: true,
+	}, nil
+}
+
+func MatchDataEvent(ctx context.Context, nk runtime.NakamaModule, matchID MatchID, data any) error {
+	// Skip sending: EventMatchDataJournal.Process() is a no-op (journal persistence
+	// is disabled). Sending wastes a queue slot and ~10-50KB of serialized JSON per
+	// event. Re-enable this when journal persistence is implemented.
+	return nil
+}

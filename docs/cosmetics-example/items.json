@@ -1,0 +1,17 @@
+{"items": [
+  {"name": "rwd_tag_eml_s1", "display_name": "EML S1", "description": "EML Season 1", "kind": "tag", "rarity": "superb", "icon": "d85cf0a9ebbc6a44", "unlock": {"league": "eml", "season": "1", "prestige": "player"}},
+  {"name": "rwd_tag_eml_s1_finalist", "display_name": "EML S1 Finals", "description": "EML Season 1 Finalist", "kind": "tag", "rarity": "superb", "icon": "77f25b1288c06cb6", "unlock": {"league": "eml", "season": "1", "prestige": "finalist"}},
+  {"name": "rwd_tag_eml_s1_champion", "display_name": "EML S1 Champ", "description": "EML Season 1 Champion", "kind": "tag", "rarity": "superb", "icon": "391a6acdf8d304f8", "unlock": {"league": "eml", "season": "1", "prestige": "champion"}},
+  {"name": "rwd_tag_eml_s2", "display_name": "EML S2", "description": "EML Season 2", "kind": "tag", "rarity": "superb", "icon": "d85cf3a9ebbc6a44", "unlock": {"league": "eml", "season": "2", "prestige": "player"}},
+  {"name": "rwd_tag_eml_s2_finalist", "display_name": "EML S2 Finals", "description": "EML Season 2 Finalist", "kind": "tag", "rarity": "superb", "icon": "6265e49bb5bd02e4", "unlock": {"league": "eml", "season": "2", "prestige": "finalist"}},
+  {"name": "rwd_tag_eml_s2_champion", "display_name": "EML S2 Champ", "description": "EML Season 2 Champion", "kind": "tag", "rarity": "superb", "icon": "2c8dd544c5ae6aaa", "unlock": {"league": "eml", "season": "2", "prestige": "champion"}},
+  {"name": "rwd_tag_eml_s3", "display_name": "EML S3", "description": "EML Season 3", "kind": "tag", "rarity": "superb", "icon": "d85cf2a9ebbc6a44", "unlock": {"league": "eml", "season": "3", "prestige": "player"}},
+  {"name": "rwd_tag_eml_s3_finalist", "display_name": "EML S3 Finals", "description": "EML Season 3 Finalist", "kind": "tag", "rarity": "superb", "icon": "6ee26f9a841783a0", "unlock": {"league": "eml", "season": "3", "prestige": "finalist"}},
+  {"name": "rwd_tag_eml_s3_champion", "display_name": "EML S3 Champ", "description": "EML Season 3 Champion", "kind": "tag", "rarity": "superb", "icon": "200a5e45f404ebee", "unlock": {"league": "eml", "season": "3", "prestige": "champion"}},
+  {"name": "rwd_tag_eml_s4", "display_name": "EML S4", "description": "EML Season 4", "kind": "tag", "rarity": "superb", "icon": "d85cf5a9ebbc6a44", "unlock": {"league": "eml", "season": "4", "prestige": "player"}},
+  {"name": "rwd_tag_eml_s4_finalist", "display_name": "EML S4 Finals", "description": "EML Season 4 Finalist", "kind": "tag", "rarity": "superb", "icon": "6ecb9ead3fc9d528", "unlock": {"league": "eml", "season": "4", "prestige": "finalist"}},
+  {"name": "rwd_tag_eml_s4_champion", "display_name": "EML S4 Champ", "description": "EML Season 4 Champion", "kind": "tag", "rarity": "superb", "icon": "2023af724fdabd66", "unlock": {"league": "eml", "season": "4", "prestige": "champion"}},
+  {"name": "rwd_tag_eml_s5", "display_name": "EML S5", "description": "EML Season 5", "kind": "tag", "rarity": "superb", "icon": "d85cf4a9ebbc6a44", "unlock": {"league": "eml", "season": "5", "prestige": "player"}},
+  {"name": "rwd_tag_eml_s5_finalist", "display_name": "EML S5 Finals", "description": "EML Season 5 Finalist", "kind": "tag", "rarity": "superb", "icon": "624c15ac0e63546c", "unlock": {"league": "eml", "season": "5", "prestige": "finalist"}},
+  {"name": "rwd_tag_eml_s5_champion", "display_name": "EML S5 Champ", "description": "EML Season 5 Champion", "kind": "tag", "rarity": "superb", "icon": "2ca424737e703c22", "unlock": {"league": "eml", "season": "5", "prestige": "champion"}}
+]}

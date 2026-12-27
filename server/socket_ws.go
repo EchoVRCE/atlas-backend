@@ -1,0 +1,175 @@
+// Copyright 2018 The Nakama Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package server
+
+import (
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/gofrs/uuid/v5"
+	"github.com/gorilla/websocket"
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protojson"
+)
+
+func NewSocketWsAcceptor(logger *zap.Logger, config Config, sessionRegistry SessionRegistry, sessionCache SessionCache, statusRegistry StatusRegistry, matchmaker Matchmaker, tracker Tracker, metrics Metrics, runtime *Runtime, protojsonMarshaler *protojson.MarshalOptions, protojsonUnmarshaler *protojson.UnmarshalOptions, pipeline *Pipeline, evrPipeline *EvrPipeline, storageIndex StorageIndex) func(http.ResponseWriter, *http.Request) {
+	upgrader := &websocket.Upgrader{
+		ReadBufferSize:  config.GetSocket().ReadBufferSizeBytes,
+		WriteBufferSize: config.GetSocket().WriteBufferSizeBytes,
+		// EVR game clients are native applications that don't send browser Origin
+		// headers, so origin validation would reject legitimate game connections.
+		// Authentication is enforced via JWT tokens validated in the handler below.
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+
+	sessionIdGen := uuid.NewGenWithHWAF(func() (net.HardwareAddr, error) {
+		hash := NodeToHash(config.GetName())
+		return hash[:], nil
+	})
+
+	// This handler will be attached to the API Gateway server.
+	return func(w http.ResponseWriter, r *http.Request) {
+		// Check format.
+		var format SessionFormat
+		switch r.URL.Query().Get("format") {
+		case "", "json":
+			format = SessionFormatJson
+		case "protobuf":
+			format = SessionFormatProtobuf
+		case "evr":
+			format = SessionFormatEVR
+		default:
+			// Invalid values are rejected.
+			http.Error(w, "Invalid format parameter", 400)
+			return
+		}
+
+		// Check authentication.
+		var token string
+		if auth := r.Header["Authorization"]; len(auth) >= 1 {
+			// Attempt header based authentication.
+			const prefix = "Bearer "
+			if !strings.HasPrefix(auth[0], prefix) {
+				http.Error(w, "Missing or invalid token", 401)
+				return
+			}
+			token = auth[0][len(prefix):]
+		} else {
+			// Attempt query parameter based authentication.
+			token = r.URL.Query().Get("token")
+		}
+		if token == "" {
+			http.Error(w, "Missing or invalid token", 401)
+			return
+		}
+
+		var (
+			ok       bool
+			userID   uuid.UUID         = uuid.Nil
+			username string            = ""
+			vars     map[string]string = nil
+			expiry   int64             = 0
+			tokenID  string
+		)
+		switch format {
+		case SessionFormatEVR:
+			if token != config.GetSocket().ServerKey {
+				// Try JWT auth (device auth flow via Bearer token).
+				// Server-key auth is the fall-through: legacy EVR clients carry
+				// no user identity, and falling through to the upgrade below
+				// IS the authorization.
+				userID, username, vars, expiry, tokenID, _, ok = parseToken([]byte(config.GetSession().EncryptionKey), token)
+				if !ok || !sessionCache.IsValidSession(userID, expiry, tokenID) {
+					http.Error(w, "Missing or invalid token", 401)
+					return
+				}
+			}
+		default:
+			userID, username, vars, expiry, tokenID, _, ok = parseToken([]byte(config.GetSession().EncryptionKey), token)
+			if !ok || !sessionCache.IsValidSession(userID, expiry, tokenID) {
+				http.Error(w, "Missing or invalid token", 401)
+				return
+			}
+		}
+
+		// Extract lang query parameter. Use a default if empty or not present.
+		lang := "en"
+		if langParam := r.URL.Query().Get("lang"); langParam != "" {
+			lang = langParam
+		}
+
+		// Upgrade to WebSocket.
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			// http.Error is invoked automatically from within the Upgrade function.
+			logger.Debug("Could not upgrade to WebSocket", zap.Error(err))
+			return
+		}
+
+		clientIP, clientPort := extractClientAddressFromRequest(logger, r)
+
+		status, _ := strconv.ParseBool(r.URL.Query().Get("status"))
+		sessionID := uuid.Must(sessionIdGen.NewV1())
+
+		// Mark the start of the session.
+		metrics.CountWebsocketOpened(1)
+
+		// TODO Add a preliminary EVR consumer to handle the first "authenticating" messages from the client and then
+		// hands off the authenticated session to the main consumer.
+
+		// Wrap the connection for application handling.
+		session := NewSessionWS(logger, config, format, sessionID, userID, username, vars, expiry, clientIP, clientPort, lang, protojsonMarshaler, protojsonUnmarshaler, conn, sessionRegistry, statusRegistry, matchmaker, tracker, metrics, pipeline, evrPipeline, runtime, *r, storageIndex)
+
+		// Add to the session registry.
+		sessionRegistry.Add(session)
+
+		// Register initial status tracking and presence(s) for this session.
+		statusRegistry.Follow(sessionID, map[uuid.UUID]struct{}{userID: {}})
+		if format != SessionFormatEVR { // Evr sessions are authenticated in-band.
+
+			if status {
+				// Both notification and status presence.
+				tracker.TrackMulti(session.Context(), sessionID, []*TrackerOp{
+					{
+						Stream: PresenceStream{Mode: StreamModeNotifications, Subject: userID},
+						Meta:   PresenceMeta{Format: format, Username: username, Hidden: true},
+					},
+					{
+						Stream: PresenceStream{Mode: StreamModeStatus, Subject: userID},
+						Meta:   PresenceMeta{Format: format, Username: username, Status: ""},
+					},
+				}, userID)
+			} else {
+				// Only notification presence.
+				tracker.Track(session.Context(), sessionID, PresenceStream{Mode: StreamModeNotifications, Subject: userID}, userID, PresenceMeta{Format: format, Username: username, Hidden: true})
+			}
+
+			if config.GetSession().SingleSocket {
+				// Kick any other sockets for this user.
+				go sessionRegistry.SingleSession(session.Context(), tracker, userID, sessionID)
+			}
+		}
+		if format == SessionFormatEVR && r.URL.Query().Get("resume") == "1" {
+			greetResumingServer(logger, session)
+		}
+		// Allow the server to begin processing incoming messages from this session.
+		session.Consume()
+
+		// Mark the end of the session.
+		metrics.CountWebsocketClosed(1)
+	}
+}

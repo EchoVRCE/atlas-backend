@@ -1,0 +1,15 @@
+{
+  "sheets": [
+    {"id": "the-archive-spreadsheets-id", "frozen": true},
+    {"id": "the-live-spreadsheets-id"}
+  ],
+  "settings": "https://league.example.org/settings.json",
+  "seasons": [
+    {"season": "1", "start": "2024-06-10", "finals": "2024-09-29", "champion": "Ignite", "finalist": "Goon Squad"},
+    {"season": "2", "start": "2024-11-04", "finals": "2025-02-23", "champion": "200", "finalist": "whatever"},
+    {"season": "3", "start": "2025-04-07", "finals": "2025-07-20", "champion": "200", "finalist": "WLDCRD"},
+    {"season": "4", "start": "2026-02-02", "finals": "2026-05-17", "champion": "Ren", "finalist": "frug"},
+    {"season": "5", "start": "2026-07-13", "finals": "2026-11-08", "champion": "Ren", "finalist": "Purgatory"},
+    {"season": "6", "start": "2026-12-28"}
+  ]
+}
