@@ -224,6 +224,9 @@ func equippedCosmeticsForProfile(evrProfile *EVRProfile, metricsCounterAdd metri
 		cosmeticLoadout.Emote = "emote_blink_smiley_a"
 		cosmeticLoadout.SecondEmote = "emote_blink_smiley_a"
 	}
+	if cosmeticLoadout.SecondEmote == "emote_kissy_lips_a" {
+		cosmeticLoadout.SecondEmote = "emote_blink_smiley_a"
+	}
 
 	return cosmeticLoadout, cosmetics, nil
 }

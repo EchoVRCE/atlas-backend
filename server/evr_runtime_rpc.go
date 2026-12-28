@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/gofrs/uuid/v5"
@@ -21,6 +23,8 @@ import (
 	"github.com/heroiclabs/nakama/v3/internal/intents"
 	"github.com/heroiclabs/nakama/v3/server/evr"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -272,6 +276,12 @@ func MatchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime
 		}
 
 	} else {
+
+		if !fullAccess {
+			if err := checkMatchQuery(request.Query); err != nil {
+				return "", err
+			}
+		}
 
 		// Get all the matches
 		matches, err = nk.MatchList(ctx, MatchListLimit, true, "", nil, nil, request.Query)
@@ -1159,7 +1169,16 @@ func PrepareMatchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk 
 		"state":    string(data),
 	}).Info("Match prepared")
 
-	return string(data), nil
+	// As in match/allocate: only Global Private Data Access sees where players are; the server endpoint stays.
+	privileged, err := callerHasPrivateDataAccess(ctx, db, userID)
+	if err != nil {
+		return "", runtime.NewError("failed to check private data access", StatusInternalError)
+	}
+	if !privileged {
+		label = label.RedactPlayerLocation()
+	}
+
+	return label.GetLabelIndented(), nil
 }
 
 type AuthenticatePasswordRequest struct {
@@ -1375,6 +1394,15 @@ func lookupUserID(ctx context.Context, db *sql.DB, nk runtime.NakamaModule, requ
 	}
 }
 
+// accountLookupError answers a lookup that found no account with a 404, so that the caller can tell it from a failure
+// of ours: an error that is no runtime.Error reaches the caller as a 500.
+func accountLookupError(err error) error {
+	if errors.Is(err, ErrAccountNotFound) || status.Code(err) == codes.NotFound {
+		return runtime.NewError("account not found", StatusNotFound)
+	}
+	return err
+}
+
 func (h *RPCHandler) AccountLookupRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
 	var request *AccountLookupRequest
 	var err error
@@ -1418,13 +1446,13 @@ func (h *RPCHandler) AccountLookupRPC(ctx context.Context, logger runtime.Logger
 	// Perform user lookup
 	userID, err := lookupUserID(ctx, db, nk, request)
 	if err != nil {
-		return "", err
+		return "", accountLookupError(err)
 	}
 
 	// Get the user's account data.
 	account, err := nk.AccountGetId(ctx, userID)
 	if err != nil {
-		return "", err
+		return "", accountLookupError(err)
 	}
 
 	response := AccountLookupRPCResponse{
@@ -1616,10 +1644,24 @@ type DisplayNameMatchItem struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
+// AccountSearchRPC (account/search) suggests up to accountSearchMaxResults players whose username or display name contains
+// the text, online or not. For global operators, and the auditors and enforcers of a guild.
 func AccountSearchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
 	// Require an authenticated caller
-	if callerID, _ := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string); callerID == "" {
+	callerID, _ := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
+	if callerID == "" {
 		return "", runtime.NewError("unauthorized", 7)
+	}
+	allowed, err := callerIsGlobalOperator(ctx, db, callerID)
+	if err == nil && !allowed {
+		allowed, err = canSearchAccounts(ctx, nk, callerID)
+	}
+	if err != nil {
+		logger.WithField("error", err).Error("Failed to check who may search accounts")
+		return "", runtime.NewError("Failed to check your permissions", StatusInternalError)
+	}
+	if !allowed {
+		return "", runtime.NewError("You must be a guild auditor, a guild enforcer or a global operator", StatusPermissionDenied)
 	}
 
 	request := AccountSearchRequest{}
@@ -1651,39 +1693,19 @@ func AccountSearchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk
 		}
 	}
 
-	if request.Limit == 0 {
-		request.Limit = 10
+	text := strings.ToLower(strings.TrimSpace(request.DisplayNamePattern))
+	if n := utf8.RuneCountInString(text); n < accountSearchMinLen || n > accountSearchMaxLen {
+		return "", runtime.NewError(fmt.Sprintf("Type %d to %d characters of the name", accountSearchMinLen, accountSearchMaxLen), StatusInvalidArgument)
+	}
+	limit := accountSearchMaxResults
+	if request.Limit > 0 {
+		limit = min(request.Limit, limit)
 	}
 
-	if request.DisplayNamePattern == "" {
-		return "", runtime.NewError("Search pattern name is empty", StatusInvalidArgument)
-	}
-
-	limit := min(request.Limit, 100)
-
-	matches, err := DisplayNameCacheRegexSearch(ctx, nk, request.DisplayNamePattern, limit)
+	results, err := displayNameContainsSearch(ctx, nk, text, limit)
 	if err != nil {
-		return "", runtime.NewError(err.Error(), StatusInternalError)
-	}
-
-	// Filter results to only include display names that contain the search pattern
-	results := make([]DisplayNameMatchItem, 0, len(matches))
-	for _, match := range matches {
-		displayNameL := strings.ToLower(match.DisplayName)
-		if strings.Contains(displayNameL, request.DisplayNamePattern) {
-			results = append(results, DisplayNameMatchItem{
-				DisplayName: match.DisplayName,
-				Username:    match.Username,
-				UserID:      match.UserID,
-				GroupID:     match.GroupID,
-				UpdatedAt:   match.UpdatedAt,
-			})
-		}
-	}
-
-	// Already sorted by DisplayNameCacheRegexSearch, just limit
-	if len(results) > limit {
-		results = results[:limit]
+		logger.WithField("error", err).Error("Failed to search accounts")
+		return "", runtime.NewError("Failed to search for players", StatusInternalError)
 	}
 
 	responseData, err := json.Marshal(AccountSearchResponse{
@@ -1918,7 +1940,7 @@ type ServerScoresRPCRequest struct {
 }
 
 type ServerScoresRPCResponse struct {
-	Scores map[string]float64 `json:"scores"`
+	Scores map[string]float64 `json:"scores"` // by server: its external IP for Global Private Data Access, else its SaltedEndpointID
 }
 
 func (r *ServerScoresRPCResponse) String() string {
@@ -1992,8 +2014,19 @@ func ServerScoresRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk 
 		}
 	}
 
+	// A server's address is for Global Private Data Access only.
+	privileged := false
+	if userID, _ := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string); userID != "" {
+		if privileged, err = callerHasPrivateDataAccess(ctx, db, userID); err != nil {
+			return "", runtime.NewError("failed to check private data access", StatusInternalError)
+		}
+	}
+
 	scoresByServer := make(map[string]float64, len(latencies))
 	for server, latencies := range latencies {
+		if !privileged {
+			server = SaltedEndpointID(serverScoresPurpose, server)
+		}
 		if len(latencies) != len(request.DiscordIDs) {
 			scoresByServer[server] = 999
 		}

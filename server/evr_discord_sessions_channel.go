@@ -236,11 +236,13 @@ func (sm *SessionsChannelManager) createSessionEmbed(label *MatchLabel, _ *Guild
 		maxPlayers = MaxPlayersArenaCombatPublic
 	}
 
-	// Determine server location (approximate)
-	serverLocation := "Unknown"
+	// Determine server location (approximate). Everybody in the channel reads it: no address.
+	serverLocation, serverRegion := "Unknown", ""
 	if label.GameServer != nil {
-		// Use the endpoint string for server location
-		serverLocation = label.GameServer.Endpoint.String()
+		if location := label.GameServer.Location(true); location != "" {
+			serverLocation = location
+		}
+		serverRegion = label.GameServer.DefaultRegion
 	}
 
 	// Get operator information
@@ -268,12 +270,11 @@ func (sm *SessionsChannelManager) createSessionEmbed(label *MatchLabel, _ *Guild
 		},
 	}
 
-	// Add endpoint if available
-	if label.GameServer != nil {
-		endpoint := fmt.Sprintf("`%s`", label.GameServer.Endpoint.String())
+	// Add the region if there is one
+	if serverRegion != "" {
 		mainEmbed.Fields = append(mainEmbed.Fields, &discordgo.MessageEmbedField{
-			Name:   "Endpoint",
-			Value:  endpoint,
+			Name:   "Server Region",
+			Value:  serverRegion,
 			Inline: true,
 		})
 	}

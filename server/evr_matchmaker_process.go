@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -182,6 +183,24 @@ func groupEntriesSequentially(logger *zap.Logger, entries []runtime.MatchmakerEn
 		return nil
 	}
 
+	// One guild at a time. The lobby builder refuses a match of two guilds (groupIDFromEntrants), so a candidate that
+	// mixed them could only send its players back to the queue, round after round.
+	guilds, byGuild := make([]string, 0, 1), make(map[string][]runtime.MatchmakerEntry, 1)
+	for _, entry := range entries {
+		guild, _ := entry.GetProperties()["group_id"].(string)
+		if _, ok := byGuild[guild]; !ok {
+			guilds = append(guilds, guild)
+		}
+		byGuild[guild] = append(byGuild[guild], entry)
+	}
+	if len(guilds) > 1 {
+		var candidates [][]runtime.MatchmakerEntry
+		for _, guild := range guilds {
+			candidates = append(candidates, groupEntriesSequentially(logger, byGuild[guild])...)
+		}
+		return candidates
+	}
+
 	maxCount := 8
 	countMultiple := 2
 
@@ -328,30 +347,50 @@ func groupEntriesSequentially(logger *zap.Logger, entries []runtime.MatchmakerEn
 		currentSize = 0
 	}
 
-	for _, ticket := range ticketOrder {
-		tg := ticketMap[ticket]
-
-		// If this ticket alone exceeds maxCount, it can't fit in any candidate — skip it.
-		if len(tg.entries) > maxCount {
-			logger.Info("Matchmaker ticket larger than max candidate size, skipped",
-				zap.String("ticket", ticket),
-				zap.Int("size", len(tg.entries)),
-				zap.Int("max_count", maxCount),
-			)
-			continue
-		}
-
-		// If adding this ticket would exceed maxCount, flush the current candidate first.
-		if currentSize+len(tg.entries) > maxCount {
-			flushCurrent()
-		}
-
-		currentTickets = append(currentTickets, tg)
-		currentSize += len(tg.entries)
+	// blocks reports whether a player of ticket a has blocked a player of ticket b. A ticket's query asks for this too
+	// (MatchmakingParameters), but the entries here are the hits of all queries together, which keep nobody apart.
+	blocks := func(a, b *ticketGroup) bool {
+		return slices.ContainsFunc(a.entries, func(e runtime.MatchmakerEntry) bool {
+			blocked, _ := e.GetProperties()["blocked_ids"].(string)
+			return blocked != "" && slices.ContainsFunc(b.entries, func(o runtime.MatchmakerEntry) bool {
+				return slices.Contains(strings.Fields(blocked), o.GetPresence().GetUserId())
+			})
+		})
 	}
 
-	// Flush remaining tickets.
-	flushCurrent()
+	// One candidate at a time. A ticket that a block keeps out of it is first in line for the next one.
+	for len(ticketOrder) > 0 {
+		var next []string
+		for i, ticket := range ticketOrder {
+			tg := ticketMap[ticket]
+
+			// If this ticket alone exceeds maxCount, it can't fit in any candidate — skip it.
+			if len(tg.entries) > maxCount {
+				logger.Info("Matchmaker ticket larger than max candidate size, skipped",
+					zap.String("ticket", ticket),
+					zap.Int("size", len(tg.entries)),
+					zap.Int("max_count", maxCount),
+				)
+				continue
+			}
+
+			// If adding this ticket would exceed maxCount, flush the current candidate first.
+			if currentSize+len(tg.entries) > maxCount {
+				next = append(next, ticketOrder[i:]...)
+				break
+			}
+
+			if slices.ContainsFunc(currentTickets, func(o *ticketGroup) bool { return blocks(o, tg) || blocks(tg, o) }) {
+				next = append(next, ticket)
+				continue
+			}
+
+			currentTickets = append(currentTickets, tg)
+			currentSize += len(tg.entries)
+		}
+		flushCurrent()
+		ticketOrder = next
+	}
 
 	return candidates
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,13 +38,38 @@ func (e *deviceAuthIssueEnv) refresh(t *testing.T, refreshToken string) (map[str
 	t.Helper()
 	payload, err := json.Marshal(map[string]string{"refresh_token": refreshToken})
 	require.NoError(t, err)
-	out, err := deviceAuthRefresh(context.Background(), e.logger, e.nk, e.key, fakeDiscordLookup, string(payload))
+	out, err := deviceAuthRefresh(context.Background(), e.logger, e.nk, e.key, fakeDiscordLookup, neverDisabled, string(payload))
 	if err != nil {
 		return nil, err
 	}
 	var body map[string]any
 	require.NoError(t, json.Unmarshal([]byte(out), &body))
 	return body, nil
+}
+
+func neverDisabled(context.Context, string) (bool, error) { return false, nil }
+
+// A disabled account gets the answer of an invalid token. When the account cannot be looked up the answer is another one,
+// so that a client keeps its token and tries again.
+func TestDeviceAuthRefresh_AsksWhetherTheAccountIsDisabled(t *testing.T) {
+	e := newDeviceAuthIssueEnv(t)
+	userID := uuid.Must(uuid.NewV4()).String()
+	pair, err := mintDeviceAuthTokenPair(e.nk, userID, "alice", "")
+	require.NoError(t, err)
+	ask := func(refreshToken string, isDisabled accountDisabledCheck) error {
+		out, err := deviceAuthRefresh(context.Background(), e.logger, e.nk, e.key, fakeDiscordLookup, isDisabled, `{"refresh_token":"`+refreshToken+`"}`)
+		require.Equal(t, err != nil, out == "")
+		return err
+	}
+	require.NoError(t, ask(pair.RefreshToken, neverDisabled))
+
+	invalid := ask("not-a-jwt", neverDisabled)
+	require.Error(t, invalid)
+	require.Equal(t, invalid, ask(pair.RefreshToken, func(_ context.Context, asked string) (bool, error) { return asked == userID, nil }))
+
+	err = ask(pair.RefreshToken, func(context.Context, string) (bool, error) { return false, errors.New("db down") })
+	require.Error(t, err)
+	require.Equal(t, StatusInternalError, runtimeErrCode(t, err))
 }
 
 func (e *deviceAuthIssueEnv) issue(ctx context.Context) (map[string]any, error) {
@@ -59,6 +86,65 @@ func (e *deviceAuthIssueEnv) issue(ctx context.Context) (map[string]any, error) 
 
 func fakeDiscordLookup(_ context.Context, _ string) (string, error) {
 	return "123456789012345678", nil
+}
+
+// With no answer from the database nobody gets a token, and nobody is told that their login or token is no good.
+func TestTokens_DatabaseErrorMintsNothing(t *testing.T) {
+	e := newDeviceAuthIssueEnv(t)
+	userID := uuid.Must(uuid.NewV4()).String()
+
+	out, err := DeviceAuthIssueRpc(sessionCtx(userID, "alice", nil), e.logger, stubDB(t), e.nk, "")
+	require.Error(t, err)
+	require.Equal(t, StatusInternalError, runtimeErrCode(t, err))
+	require.Empty(t, out)
+
+	mint := func(string, string, string) (string, error) {
+		t.Error("a token was made")
+		return "{}", nil
+	}
+	login := func(context.Context, string) (string, string, string, error) {
+		return userID, "alice", "123456789012345678", nil
+	}
+	h := NewRuntimeTokenHTTPHandler(e.logger, newDeviceAuthRateLimiter(10, time.Minute), runtimeTokenCheckDB(stubDB(t)), mint,
+		runtimeTokenEnabledLogin(login, accountDisabledDB(stubDB(t))), mint)
+	w := postRuntimeToken(h, http.MethodPost, `{"login_key":"`+strings.Repeat("ab", 32)+`"}`)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	require.NotContains(t, w.Body.String(), "not logged in")
+}
+
+// noMintNK fails the test when a token is made.
+type noMintNK struct {
+	*RuntimeGoNakamaModule
+	t *testing.T
+}
+
+func (n noMintNK) AuthenticateTokenGenerate(string, string, int64, map[string]string) (string, int64, error) {
+	n.t.Error("a token was made")
+	return "a token", 0, nil
+}
+
+// The refresh of an impersonation asks about two accounts. An answer about the player alone is not enough.
+func TestTokens_DatabaseErrorOnTheDeveloperMintsNothing(t *testing.T) {
+	e := newDeviceAuthIssueEnv(t)
+	player, developer := uuid.Must(uuid.NewV4()).String(), uuid.Must(uuid.NewV4()).String()
+	pair, err := mintImpersonationTokenPair(e.nk, player, "alice", "", developer, time.Now().Add(time.Hour).Unix())
+	require.NoError(t, err)
+	_, err = e.refresh(t, pair.RefreshToken)
+	require.NoError(t, err, "premise: with an answer about both it refreshes")
+
+	var asked []string
+	noAnswerAbout := func(_ context.Context, userID string) (bool, error) {
+		asked = append(asked, userID)
+		if userID == developer {
+			return false, errors.New("db down")
+		}
+		return false, nil
+	}
+	out, err := deviceAuthRefresh(context.Background(), e.logger, noMintNK{e.nk, t}, e.key, fakeDiscordLookup, noAnswerAbout, `{"refresh_token":"`+pair.RefreshToken+`"}`)
+	require.Error(t, err)
+	require.Equal(t, StatusInternalError, runtimeErrCode(t, err))
+	require.Empty(t, out)
+	require.Contains(t, asked, developer)
 }
 
 // sessionCtx builds the context Nakama hands an RPC. The keys are untyped

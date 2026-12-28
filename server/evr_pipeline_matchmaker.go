@@ -41,6 +41,19 @@ func (p *EvrPipeline) lobbySessionRequest(ctx context.Context, logger *zap.Logge
 		return fmt.Errorf("expected evr.LobbySessionRequest, got %T", in)
 	}
 
+	// Before any other work: a client that was just refused this match as full, and asks again.
+	if join, ok := in.(*evr.LobbyJoinSessionRequest); ok {
+		if params, ok := LoadParams(ctx); ok {
+			if err := params.fullMatches.answer(join, time.Now()); err != nil {
+				p.nk.metrics.CustomCounter("lobby_join_full_repeat", nil, 1)
+				if err := session.SendEvr(LobbySessionFailureFromError(request.GetMode(), request.GetGroupID(), err)); err != nil {
+					logger.Error("Failed to send lobby session failure message", zap.Error(err))
+				}
+				return nil
+			}
+		}
+	}
+
 	go func() {
 
 		lobbyParams, err := NewLobbyParametersFromRequest(ctx, logger, p.nk, session, in.(evr.LobbySessionRequest))
@@ -68,7 +81,8 @@ func (p *EvrPipeline) lobbySessionRequest(ctx context.Context, logger *zap.Logge
 // answerLobbySessionRequestError answers a lobby session request that failed: the client is sent a
 // LobbySessionFailure for err, then the failure is posted to the guild's error channel. It is the one
 // place a failed request is answered. The post goes to Discord, which rate-limits, so it runs after
-// the client's answer and off this goroutine (postLobbyErrorAuditAsync).
+// the client's answer and off this goroutine (postLobbyErrorAuditAsync). A client that keeps asking for
+// a full match is posted once a minute (fullMatchRefusals).
 func (p *EvrPipeline) answerLobbySessionRequestError(ctx context.Context, logger *zap.Logger, session *sessionWS, in evr.Message, request evr.LobbySessionRequest, lobbyParams *LobbySessionParameters, err error) {
 	if lobbyParams.Verbose {
 		if sendErr := session.Send(&rtapi.Envelope{
@@ -89,17 +103,29 @@ func (p *EvrPipeline) answerLobbySessionRequestError(ctx context.Context, logger
 	}
 	logger.Debug("Failed to process lobby session request", zap.Error(err))
 
+	post := true
 	params, ok := LoadParams(ctx)
 	if !ok {
 		logger.Error("Failed to load params from context")
 	} else {
 		params.lastMatchmakingError.Store(err)
+		// Kept before the client is answered: its next ask comes at once.
+		if join, ok := in.(*evr.LobbyJoinSessionRequest); ok && isFullMatchError(err) {
+			role := join.GetEntrantRole(0)
+			if !lobbyParams.NextMatchID.IsNil() {
+				role = lobbyParams.Role // a join directive chose it, for this join only
+			}
+			post = params.fullMatches.refused(join.LobbyID, role, err, time.Now())
+		}
 	}
 
 	if err := session.SendEvr(LobbySessionFailureFromError(request.GetMode(), request.GetGroupID(), err)); err != nil {
 		logger.Error("Failed to send lobby session failure message", zap.Error(err))
 	}
 
+	if !post {
+		return
+	}
 	p.postLobbyErrorAuditAsync(ctx, logger, session.ID().String(), lobbyParams.GroupID.String(), fmt.Sprintf("```fix\n%s\n\n%T failed:\n %v\n```", session.Username(), in, err), err)
 }
 

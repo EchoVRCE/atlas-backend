@@ -46,6 +46,11 @@ func regexEscapeForBluge(s string) string {
 			// If Bluge's lexer would strip that backslash, add an extra one.
 			if strings.ContainsRune(blugeReservedChars, ch) {
 				result.WriteByte('\\')
+				if ch == '^' || ch == '\\' {
+					// The lexer ends the string at a bare ^ and takes a bare backslash for an escape,
+					// so these two need an escape of their own as well.
+					result.WriteByte('\\')
+				}
 			}
 		} else if strings.ContainsRune(blugeReservedChars, ch) {
 			// ch is NOT a regex metacharacter but IS a Bluge reserved char

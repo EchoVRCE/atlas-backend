@@ -83,8 +83,8 @@ func InitializeEvrRuntimeModule(ctx context.Context, logger runtime.Logger, db *
 	if err = initializer.RegisterBeforeDeleteStorageObjects(BeforeDeleteStorageObjectsHook); err != nil {
 		return fmt.Errorf("unable to register BeforeDeleteStorageObjects hook: %w", err)
 	}
-	if err = initializer.RegisterAfterListMatches(AfterListMatchesHook); err != nil {
-		return fmt.Errorf("unable to register AfterListMatches hook: %w", err)
+	if err = registerMatchListHooks(initializer); err != nil {
+		return err
 	}
 
 	ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_ENV, vars) // ignore lint

@@ -164,9 +164,19 @@ func (e Endpoint) ExternalAddress() string {
 }
 
 // GetHostID returns a string of "internalIP:externalIP"
-// This is used to identify the host in the game server selection process.
+// A server with an internal IP of its own, such as a container, is a host of its own here.
 func (e Endpoint) GetHostID() string {
 	return ipString(e.InternalIP) + ":" + ipString(e.ExternalIP)
+}
+
+// GetPublicHostID returns the external IP, without the port. The game server
+// selection counts a host's matches by it: the internal IP can differ for every
+// server on one machine. Without an external IP it is the same as GetHostID.
+func (e Endpoint) GetPublicHostID() string {
+	if e.ExternalIP == nil {
+		return e.GetHostID()
+	}
+	return e.ExternalIP.String()
 }
 
 func (e Endpoint) GetExternalIP() string {

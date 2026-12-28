@@ -13,13 +13,13 @@ import (
 func buildEVRRPCRegistrations(rpcHandler *RPCHandler, sbmm *SkillBasedMatchmaker) []RPCRegistration {
 	return []RPCRegistration{
 		// Account management
-		// account/search - Authenticated users, filtered by shared guild membership in RPC
+		// account/search - Global operators, guild auditors and guild enforcers (checked in RPC)
 		{
 			ID:      "account/search",
 			Handler: AccountSearchRPC,
 			Permission: &RPCPermission{
 				RequireAuth:   true,
-				AllowedGroups: []string{}, // Any authenticated user, filtered in RPC
+				AllowedGroups: []string{},
 			},
 		},
 		// account/lookup - Authenticated users who share a guild
@@ -384,6 +384,11 @@ func buildEVRRPCRegistrations(rpcHandler *RPCHandler, sbmm *SkillBasedMatchmaker
 				AllowedGroups: []string{},
 			},
 		},
+
+		// player/avatars - Global operators, and guild owners and enforcers for the players in their guilds
+		{ID: "player/avatars", Handler: PlayerAvatarsRPC, Permission: &RPCPermission{RequireAuth: true, AllowedGroups: []string{}}},
+		// guild/player/roles - One's own guilds and roles; another player's in the guilds the caller is staff of (in RPC)
+		{ID: "guild/player/roles", Handler: GuildPlayerRolesRPC, Permission: &RPCPermission{RequireAuth: true, AllowedGroups: []string{}}},
 
 		// Guild player rename - Global operators or guild enforcers
 		{

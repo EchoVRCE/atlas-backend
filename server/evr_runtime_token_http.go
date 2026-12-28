@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -78,7 +79,8 @@ func runtimeTokenCheckDB(db *sql.DB) runtimeTokenCheck {
 type runtimeTokenByLogin func(ctx context.Context, loginKey string) (userID, username, discordID string, err error)
 
 // runtimeTokenLoginSession finds the login among this server's sessions. A login that was refused, or is not decided yet,
-// has no key (SessionParameters.loginKey).
+// has no key (SessionParameters.loginKey). One on a socket that was opened with an impersonation's token gets none: the
+// new token would not carry the impersonated_by mark.
 func runtimeTokenLoginSession(sessions SessionRegistry) runtimeTokenByLogin {
 	return func(_ context.Context, loginKey string) (userID, username, discordID string, err error) {
 		sum := sha256.Sum256([]byte(loginKey))
@@ -86,7 +88,7 @@ func runtimeTokenLoginSession(sessions SessionRegistry) runtimeTokenByLogin {
 		err = errRuntimeTokenDenied
 		sessions.Range(func(session Session) bool {
 			s, ok := session.(*sessionWS)
-			if !ok {
+			if !ok || s.Vars()["impersonated_by"] != "" {
 				return true
 			}
 			params, ok := LoadParams(s.Context())
@@ -105,6 +107,24 @@ func runtimeTokenLoginSession(sessions SessionRegistry) runtimeTokenByLogin {
 			return false
 		})
 		return userID, username, discordID, err
+	}
+}
+
+// runtimeTokenEnabledLogin is byLogin without the players whose account was disabled after they logged in: a login keeps
+// the profile it began with.
+func runtimeTokenEnabledLogin(byLogin runtimeTokenByLogin, isDisabled accountDisabledCheck) runtimeTokenByLogin {
+	return func(ctx context.Context, loginKey string) (userID, username, discordID string, err error) {
+		if userID, username, discordID, err = byLogin(ctx, loginKey); err != nil {
+			return "", "", "", err
+		}
+		disabled, err := isDisabled(ctx, userID)
+		if err != nil {
+			return "", "", "", fmt.Errorf("could not look up the account of the login: %w", err)
+		}
+		if disabled {
+			return "", "", "", errRuntimeTokenDenied
+		}
+		return userID, username, discordID, nil
 	}
 }
 
@@ -150,6 +170,10 @@ func NewRuntimeTokenHTTPHandler(logger runtime.Logger, limiter *deviceAuthRateLi
 		if json.Unmarshal(body, &request) == nil && runtimeTokenLoginKeyPattern.MatchString(request.LoginKey) {
 			fields["by"] = "login"
 			userID, username, discordID, err := byLogin(r.Context(), request.LoginKey)
+			if err != nil && !errors.Is(err, errRuntimeTokenDenied) {
+				answer("", err, "")
+				return
+			}
 			if err != nil {
 				message = "runtime token request denied"
 				http.Error(rec, "not logged in", http.StatusUnauthorized)
@@ -220,6 +244,7 @@ func RegisterRuntimeTokenHTTP(logger runtime.Logger, db *sql.DB, nk runtime.Naka
 	if goNK, ok := nk.(*RuntimeGoNakamaModule); ok && goNK.sessionRegistry != nil {
 		byLogin = runtimeTokenLoginSession(goNK.sessionRegistry)
 	}
+	byLogin = runtimeTokenEnabledLogin(byLogin, accountDisabledDB(db))
 	handler := NewRuntimeTokenHTTPHandler(logger, runtimeTokenLimiter, runtimeTokenCheckDB(db), mint, byLogin, mintAccess)
 	return initializer.RegisterHttp(runtimeTokenHTTPPath, handler, http.MethodPost)
 }

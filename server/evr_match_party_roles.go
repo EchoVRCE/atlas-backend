@@ -4,10 +4,12 @@ import "github.com/heroiclabs/nakama/v3/server/evr"
 
 // A party joining a public arena or combat match together (a tablet party of up to SNSPartyMaxSize)
 // is seated by partyRolePlan: the leader keeps the role they were given, the members fill the
-// leader's team, then the other team, then the stands. A party of 10 entering an empty 4v4 match
+// leader's team, then the other team, then the stands. A party of 10 entering an empty arena match
 // therefore plays 4 against 4 (the leader's 4 on one team, the next 4 on the other) and the last 2
-// watch. Before this, every reservation took the leader's role and the gate counted the whole party
-// against that one role, so a party bigger than a team could not join at all.
+// watch. A combat team has a fifth seat, so there all 10 play; the join gate offers a party of up to
+// 8 only four seats a team, so that it still plays 4 against 4 and not 5 against 3. Before this,
+// every reservation took the leader's role and the gate counted the whole party against that one
+// role, so a party bigger than a team could not join at all.
 
 // partyRoleOpen is the open seats per role a plan draws on.
 type partyRoleOpen struct {
@@ -53,14 +55,12 @@ func partyRolePlan(leaderRole int, open partyRoleOpen, members int) (roles []int
 }
 
 // partySkipsMatchmaker reports whether a party finding a match in `mode` gets a match of its own at
-// once instead of a matchmaker ticket: a public arena or combat party bigger than one team (the
-// matchmaker builds teams from tickets, and a ticket never spans both teams).
+// once instead of a matchmaker ticket: a public arena or combat party bigger than the teams the
+// matchmaker forms (it builds teams from tickets, and a ticket never spans both teams).
 func partySkipsMatchmaker(mode evr.Symbol, partySize int) bool {
 	switch mode {
-	case evr.ModeArenaPublic:
-		return partySize > DefaultPublicArenaTeamSize
-	case evr.ModeCombatPublic:
-		return partySize > DefaultPublicCombatTeamSize
+	case evr.ModeArenaPublic, evr.ModeCombatPublic:
+		return partySize > matchmakerTeamSize
 	}
 	return false
 }

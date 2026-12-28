@@ -72,6 +72,27 @@ func TestCombatHasOpenSlots(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "seven of ten returns true",
+			matches: []*MatchLabelMeta{
+				{State: &MatchLabel{Open: true, PlayerLimit: 10, Players: makePlayers(7)}},
+			},
+			want: true,
+		},
+		{
+			name: "4v4 with the fifth seats open returns false",
+			matches: []*MatchLabelMeta{
+				{State: &MatchLabel{Open: true, PlayerLimit: 10, Players: makePlayers(8)}},
+			},
+			want: false,
+		},
+		{
+			name: "seven of eight returns true",
+			matches: []*MatchLabelMeta{
+				{State: &MatchLabel{Open: true, PlayerLimit: 8, Players: makePlayers(7)}},
+			},
+			want: true,
+		},
+		{
 			name: "one closed and one nil returns false",
 			matches: []*MatchLabelMeta{
 				{State: &MatchLabel{Open: false, PlayerLimit: 10, Players: makePlayers(2)}},

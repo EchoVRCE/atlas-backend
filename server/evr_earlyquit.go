@@ -688,6 +688,7 @@ func CheckAndStrikeEarlyQuitIfLoggedOut(ctx context.Context, logger runtime.Logg
 	// This forgives the early quit since the player logged out entirely rather than
 	// just leaving the match to join another.
 	oldPenaltyLevel := eqconfig.GetPenaltyLevel()
+	oldPenaltyTimestamp := eqconfig.PenaltyTimestamp
 	eqconfig.ForgiveLastQuit()
 
 	// Re-resolve the lockout from the reduced quit count. ForgiveLastQuit only
@@ -696,6 +697,9 @@ func CheckAndStrikeEarlyQuitIfLoggedOut(ctx context.Context, logger runtime.Logg
 	// the forgiven quit caused, and UpdateTier below reads a stale penalty
 	// level so the tier never recovers.
 	resolveAndApplyPenaltyLockout(ctx, nk, logger, eqconfig)
+	// The ladder counts the older quits' lockout from now, and that one was over before the forgiven quit. Forgiving
+	// may shorten the lockout that runs; it never starts one or makes it longer.
+	eqconfig.PenaltyTimestamp = min(eqconfig.PenaltyTimestamp, oldPenaltyTimestamp)
 
 	// Check if tier should be updated after penalty reduction
 	serviceSettings := ServiceSettings()

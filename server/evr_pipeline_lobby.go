@@ -293,8 +293,8 @@ func (p *EvrPipeline) lobbyEntrantsRemove(logger *zap.Logger, session *sessionWS
 	if err != nil {
 		if err != ErrEntrantNotFound {
 			logger.Warn("Failed to get player session by ID", zap.Error(err))
-		} else if _, err := SignalMatch(session.Context(), p.nk, matchID, SignalRemoveResumedEntrant, SignalRemoveResumedEntrantPayload{EntrantID: uuid.FromStringOrNil(message.EntrantId)}); err != nil {
-			// They may be a player of a resumed match whose login never came back.
+		} else if _, err := SignalMatch(session.Context(), p.nk, matchID, SignalRemoveResumedEntrant, SignalRemoveResumedEntrantPayload{EntrantID: uuid.FromStringOrNil(message.EntrantId), Code: message.Code}); err != nil {
+			// They may be a player of a resumed match whose login never came back, or one whose connection here was lost.
 			logger.Debug("Failed to signal match", zap.Error(err))
 		}
 	} else if presence != nil {

@@ -639,7 +639,7 @@ func (p *LobbySessionParameters) BackfillSearchQuery(includeMMR bool, includeMax
 		qparts = append(qparts, fmt.Sprintf("-label.id:%s", Query.QuoteStringValue(p.CurrentMatchID.String())))
 	}
 
-	if len(p.BlockedIDs) > 0 && slices.Contains([]evr.Symbol{evr.ModeSocialPublic, evr.ModeCombatPublic}, p.Mode) {
+	if len(p.BlockedIDs) > 0 && slices.Contains([]evr.Symbol{evr.ModeSocialPublic, evr.ModeCombatPublic, evr.ModeArenaPublic}, p.Mode) {
 		// Add each blocked user that is online to the backfill query addon
 		// Avoid backfilling matches with players that this player blocks.
 		qparts = append(qparts, fmt.Sprintf("-label.players.user_id:%s", Query.CreateMatchPattern(p.BlockedIDs)))
@@ -779,8 +779,8 @@ func (p *LobbySessionParameters) MatchmakingParameters(ticketParams *Matchmaking
 		"is_ambassador":          strconv.FormatBool(p.IsAmbassador),
 		"has_suspension_history": strconv.FormatBool(p.HasSuspensionHistoryFlag),
 	}
-	// Public arena and public combat are both 4v4.
-	const minTeamSize, maxTeamSize = 4.0, 4.0
+	// The matchmaker forms 4v4 in public arena and public combat alike.
+	const minTeamSize, maxTeamSize = float64(matchmakerTeamSize), float64(matchmakerTeamSize)
 
 	numericProperties := map[string]float64{
 		"timestamp":        float64(p.MatchmakingTimestamp.UTC().Unix()),

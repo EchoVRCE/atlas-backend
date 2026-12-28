@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,44 +29,65 @@ const (
 // try the next server" rather than a fatal error.
 var ErrPreJoinPingFailed = errors.New("pre-join ping validation failed")
 
-// preJoinPingWaiters tracks pending pre-join ping validations.
-// Key: session ID; value: channel that receives the ping response.
-// The lobbyPingResponse handler closes the channel after updating latency history.
-var preJoinPingWaiters = MapOf[uuid.UUID, chan struct{}]{}
+// preJoinPingWaiters tracks pending pre-join ping validations: per session, the
+// channel of each check that waits for a ping response, oldest first. Two checks
+// can wait for one player (a party leader's join and the member's own); each
+// sends its own request.
+var preJoinPingWaiters = struct {
+	sync.Mutex
+	bySession map[uuid.UUID][]chan struct{}
+}{bySession: make(map[uuid.UUID][]chan struct{})}
 
 // registerPreJoinPingWaiter registers a channel that will be signaled when the
 // given session sends a LobbyPingResponse.
 func registerPreJoinPingWaiter(sessionID uuid.UUID) chan struct{} {
 	ch := make(chan struct{}, 1)
-	// Evict any previous waiter for this session and signal it so its
-	// goroutine does not hang waiting on an orphaned channel.
-	if old, loaded := preJoinPingWaiters.LoadAndDelete(sessionID); loaded {
-		select {
-		case old <- struct{}{}:
-		default:
-		}
-	}
-	preJoinPingWaiters.Store(sessionID, ch)
+	preJoinPingWaiters.Lock()
+	defer preJoinPingWaiters.Unlock()
+	preJoinPingWaiters.bySession[sessionID] = append(preJoinPingWaiters.bySession[sessionID], ch)
 	return ch
 }
 
-// notifyPreJoinPingWaiter signals the waiter for the given session, if any.
+// notifyPreJoinPingWaiter signals the waiters for the given session, if any.
 // Called from lobbyPingResponse after updating the latency history. It returns
-// true if a waiter was registered and signalled.
+// true if a waiter was registered and signalled. The response answers the oldest
+// waiter's request: its channel is closed and it is done. The others are sent a
+// value, as the response may cover their server too, and stay registered.
 func notifyPreJoinPingWaiter(sessionID uuid.UUID) bool {
-	if ch, ok := preJoinPingWaiters.LoadAndDelete(sessionID); ok {
+	preJoinPingWaiters.Lock()
+	defer preJoinPingWaiters.Unlock()
+	waiters := preJoinPingWaiters.bySession[sessionID]
+	if len(waiters) == 0 {
+		return false
+	}
+	for _, ch := range waiters[1:] {
 		select {
 		case ch <- struct{}{}:
 		default:
 		}
-		return true
 	}
-	return false
+	close(waiters[0])
+	storePreJoinPingWaiters(sessionID, waiters[1:])
+	return true
 }
 
-// cleanupPreJoinPingWaiter removes a waiter registration without signaling.
-func cleanupPreJoinPingWaiter(sessionID uuid.UUID) {
-	preJoinPingWaiters.Delete(sessionID)
+// cleanupPreJoinPingWaiter removes waiter registrations without signaling: the
+// given ones, or all of the session's when none is given.
+func cleanupPreJoinPingWaiter(sessionID uuid.UUID, done ...chan struct{}) {
+	preJoinPingWaiters.Lock()
+	defer preJoinPingWaiters.Unlock()
+	storePreJoinPingWaiters(sessionID, slices.DeleteFunc(preJoinPingWaiters.bySession[sessionID], func(ch chan struct{}) bool {
+		return len(done) == 0 || slices.Contains(done, ch)
+	}))
+}
+
+// storePreJoinPingWaiters sets the session's waiters; the caller holds the lock.
+func storePreJoinPingWaiters(sessionID uuid.UUID, waiters []chan struct{}) {
+	if len(waiters) == 0 {
+		delete(preJoinPingWaiters.bySession, sessionID)
+		return
+	}
+	preJoinPingWaiters.bySession[sessionID] = waiters
 }
 
 // prewarmEntrantPings sends a single ping request covering all provided
@@ -129,7 +151,7 @@ func (p *EvrPipeline) prewarmEntrantPings(ctx context.Context, logger *zap.Logge
 
 		ch := registerPreJoinPingWaiter(ent.SessionID)
 		if err := SendEVRMessages(sess, true, evr.NewLobbyPingRequest(preJoinPingRTTMax, missing)); err != nil {
-			cleanupPreJoinPingWaiter(ent.SessionID)
+			cleanupPreJoinPingWaiter(ent.SessionID, ch)
 			logger.Warn("Failed to send pre-warm ping request",
 				zap.String("uid", ent.UserID.String()),
 				zap.Error(err))
@@ -148,7 +170,7 @@ func (p *EvrPipeline) prewarmEntrantPings(ctx context.Context, logger *zap.Logge
 		wg.Add(1)
 		go func(w waiterEntry) {
 			defer wg.Done()
-			defer cleanupPreJoinPingWaiter(w.sessionID)
+			defer cleanupPreJoinPingWaiter(w.sessionID, w.ch)
 			timer := time.NewTimer(preJoinPingTimeout)
 			defer timer.Stop()
 			select {
@@ -295,7 +317,7 @@ func (p *EvrPipeline) validatePreJoinPing(
 		np := &pending[i]
 		np.waiter = registerPreJoinPingWaiter(np.presence.SessionID)
 		if err := SendEVRMessages(np.session, true, evr.NewLobbyPingRequest(preJoinPingRTTMax, []evr.Endpoint{endpoint})); err != nil {
-			cleanupPreJoinPingWaiter(np.presence.SessionID)
+			cleanupPreJoinPingWaiter(np.presence.SessionID, np.waiter)
 			np.waiter = nil
 			logger.Warn("Failed to send pre-join ping request",
 				zap.String("uid", np.presence.UserID.String()),
@@ -332,13 +354,14 @@ func (p *EvrPipeline) validatePreJoinPing(
 				return
 			}
 
-			defer cleanupPreJoinPingWaiter(np.presence.SessionID)
+			defer cleanupPreJoinPingWaiter(np.presence.SessionID, np.waiter)
 
 			timer := time.NewTimer(preJoinPingTimeout)
 			defer timer.Stop()
 
+		wait:
 			select {
-			case <-np.waiter:
+			case _, notOurs := <-np.waiter:
 				// Ping response received. Re-load the latency history from
 				// the session in case the pointer was swapped since we cached it.
 				history := np.history
@@ -348,6 +371,9 @@ func (p *EvrPipeline) validatePreJoinPing(
 					}
 				}
 				entry, found := history.LatestEntry(extIP)
+				if notOurs && (!found || entry.Timestamp.Before(np.sentAt)) {
+					goto wait // it answered another check and says nothing of this server
+				}
 				rttMs := 0
 				if found {
 					rttMs = int(entry.RTT.Milliseconds())
@@ -457,8 +483,8 @@ func (p *EvrPipeline) validatePreJoinPing(
 		}
 	}
 	if !initiatorFailed {
-		return fmt.Errorf("%w: %w", ErrPreJoinPingFailed, NewLobbyErrorf(BadRequest, "party member could not reach server %s (%d of %d party members failed the ping check)",
-			endpoint.ExternalAddress(), len(failures), len(entrants)))
+		return fmt.Errorf("%w: %w", ErrPreJoinPingFailed, NewLobbyErrorf(BadRequest, "party member could not reach that server (%d of %d party members failed the ping check)",
+			len(failures), len(entrants)))
 	}
 
 	return fmt.Errorf("%w: %w", ErrPreJoinPingFailed, NewLobbyErrorf(Timeout, "your connection to that server is too slow or unreachable"))

@@ -55,6 +55,7 @@ type SessionParameters struct {
 	earlyQuitConfig                *atomic.Pointer[EarlyQuitPlayerState] // The early quit config
 	isGoldNameTag                  *atomic.Bool                          // If this user should have a gold name tag
 	lastMatchmakingError           *atomic.Error                         // The last matchmaking error
+	fullMatches                    fullMatchRefusals                     // The full matches the client was last refused
 	latencyHistory                 *atomic.Pointer[LatencyHistory]       // The latency history
 	unreachableServers             *atomic.Pointer[UnreachableServers]   // Per-player unreachable game servers
 	isIGPOpen                      *atomic.Bool                          // The user has IGPU open

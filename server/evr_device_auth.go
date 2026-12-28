@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/heroiclabs/nakama-common/runtime"
+	"github.com/jackc/pgx/v5/pgtype"
 	"golang.org/x/time/rate"
 )
 
@@ -340,7 +342,13 @@ func DeviceAuthPollRpc(ctx context.Context, logger runtime.Logger, db *sql.DB, n
 //
 // Limited to deviceAuthVerifyPerMinute attempts per user per minute; wrong
 // codes count.
+//
+// Refused for an impersonated session, as in device/auth/issue: the code would
+// get a pair without the impersonated_by mark, for 30 days.
 func DeviceAuthVerifyRpc(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
+	if err := refuseDisabledCaller(ctx, logger, db); err != nil {
+		return "", err
+	}
 	lookup := func(ctx context.Context, userID string) (string, error) {
 		return GetDiscordIDByUserID(ctx, db, userID)
 	}
@@ -354,6 +362,11 @@ func deviceAuthVerify(ctx context.Context, logger runtime.Logger, nk runtime.Nak
 		return "", runtime.NewError("authentication required", StatusUnauthenticated)
 	}
 	username, _ := ctx.Value(runtime.RUNTIME_CTX_USERNAME).(string)
+
+	vars, _ := ctx.Value(runtime.RUNTIME_CTX_VARS).(map[string]string)
+	if vars["impersonated_by"] != "" {
+		return "", runtime.NewError("an impersonated session cannot approve a device code", StatusPermissionDenied)
+	}
 
 	// Every attempt counts, including malformed and wrong codes.
 	if !limiter.allow(userID, time.Now()) {
@@ -456,6 +469,14 @@ type deviceAuthTokenPair struct {
 // verify, device refresh and device/auth/issue all mint through here so the
 // three cannot drift apart.
 func mintDeviceAuthTokenPair(nk runtime.NakamaModule, userID, username, discordID string) (*deviceAuthTokenPair, error) {
+	return mintImpersonationTokenPair(nk, userID, username, discordID, "", 0)
+}
+
+// mintImpersonationTokenPair is mintDeviceAuthTokenPair for a pair that replaces
+// one of admin/impersonate: both tokens name impersonatedBy, and neither outlives
+// notAfter (unix seconds), the end of the pair it replaces. With impersonatedBy
+// empty it is an ordinary pair.
+func mintImpersonationTokenPair(nk runtime.NakamaModule, userID, username, discordID, impersonatedBy string, notAfter int64) (*deviceAuthTokenPair, error) {
 	accessVars := map[string]string{}
 	refreshVars := map[string]string{"refresh": "true"}
 	if discordID != "" {
@@ -465,11 +486,16 @@ func mintDeviceAuthTokenPair(nk runtime.NakamaModule, userID, username, discordI
 
 	now := time.Now()
 	accessExpiry := now.Add(deviceAuthAccessTokenTTL).Unix()
+	refreshExpiry := now.Add(deviceAuthRefreshTokenTTL).Unix()
+	if impersonatedBy != "" {
+		accessVars["impersonated_by"] = impersonatedBy
+		refreshVars["impersonated_by"] = impersonatedBy
+		accessExpiry, refreshExpiry = min(accessExpiry, notAfter), min(refreshExpiry, notAfter)
+	}
 	accessToken, _, err := nk.AuthenticateTokenGenerate(userID, username, accessExpiry, accessVars)
 	if err != nil {
 		return nil, runtime.NewError("failed to generate token", StatusInternalError)
 	}
-	refreshExpiry := now.Add(deviceAuthRefreshTokenTTL).Unix()
 	refreshToken, _, err := nk.AuthenticateTokenGenerate(userID, username, refreshExpiry, refreshVars)
 	if err != nil {
 		return nil, runtime.NewError("failed to generate refresh token", StatusInternalError)
@@ -484,6 +510,46 @@ func mintDeviceAuthTokenPair(nk runtime.NakamaModule, userID, username, discordI
 
 // discordIDLookup resolves a Nakama user ID to its Discord ID.
 type discordIDLookup func(ctx context.Context, userID string) (string, error)
+
+// accountDisabledCheck reports whether an account must get no token: it is
+// disabled, or it does not exist.
+type accountDisabledCheck func(ctx context.Context, userID string) (bool, error)
+
+// accountDisabledDB reads the database on every call and keeps nothing, so a
+// disabled account is refused from that moment on and after a restart.
+func accountDisabledDB(db *sql.DB) accountDisabledCheck {
+	return func(ctx context.Context, userID string) (bool, error) {
+		var disabled pgtype.Timestamptz
+		err := db.QueryRowContext(ctx, "SELECT disable_time FROM users WHERE id = $1", userID).Scan(&disabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return disabled.Valid && disabled.Time.Unix() != 0, nil
+	}
+}
+
+// refuseDisabledCaller returns the error for a caller whose account is disabled.
+// The RPCs that turn the caller's access token into new tokens ask it first: an
+// access token can still be accepted after the account was disabled.
+func refuseDisabledCaller(ctx context.Context, logger runtime.Logger, db *sql.DB) error {
+	userID, _ := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
+	if userID == "" {
+		return runtime.NewError("authentication required", StatusUnauthenticated)
+	}
+	disabled, err := accountDisabledDB(db)(ctx, userID)
+	if err != nil {
+		logger.WithFields(map[string]interface{}{"user_id": userID, "error": err}).Error("Could not look up the caller's account")
+		return runtime.NewError("internal error", StatusInternalError)
+	}
+	if disabled {
+		logger.WithField("user_id", userID).Info("Token refused: the caller's account is disabled")
+		return runtime.NewError("authentication required", StatusUnauthenticated)
+	}
+	return nil
+}
 
 // deviceAuthTokenResponse renders a token pair as the RFC 6749 §5.1 body shared
 // by device/auth/refresh and device/auth/issue.
@@ -513,16 +579,17 @@ func deviceAuthTokenResponse(pair *deviceAuthTokenPair, userID, username string)
 // DeviceAuthRefreshRpc validates a device-auth refresh token (by JWT signature,
 // NOT session cache) and issues a new token pair. This survives Nakama restarts
 // because it only checks the JWT itself, not the in-memory session cache.
+// Whether the account is disabled is read from the database each time.
 func DeviceAuthRefreshRpc(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
 	config := nk.(*RuntimeGoNakamaModule).config
 	encryptionKey := []byte(config.GetSession().EncryptionKey)
 	lookup := func(ctx context.Context, userID string) (string, error) {
 		return GetDiscordIDByUserID(ctx, db, userID)
 	}
-	return deviceAuthRefresh(ctx, logger, nk, encryptionKey, lookup, payload)
+	return deviceAuthRefresh(ctx, logger, nk, encryptionKey, lookup, accountDisabledDB(db), payload)
 }
 
-func deviceAuthRefresh(ctx context.Context, logger runtime.Logger, nk runtime.NakamaModule, encryptionKey []byte, lookupDiscordID discordIDLookup, payload string) (string, error) {
+func deviceAuthRefresh(ctx context.Context, logger runtime.Logger, nk runtime.NakamaModule, encryptionKey []byte, lookupDiscordID discordIDLookup, isDisabled accountDisabledCheck, payload string) (string, error) {
 	if payload == "" {
 		return "", runtime.NewError("missing payload", StatusInvalidArgument)
 	}
@@ -558,6 +625,23 @@ func deviceAuthRefresh(ctx context.Context, logger runtime.Logger, nk runtime.Na
 		return "", runtime.NewError("not a refresh token", StatusInvalidArgument)
 	}
 
+	// The token outlives the account's right to it: a disabled account gets the answer of an invalid token. An
+	// impersonation is the account's and the developer's who asked for it.
+	holders := []string{userID.String()}
+	impersonatedBy := tokenVars["impersonated_by"]
+	if impersonatedBy != "" {
+		holders = append(holders, impersonatedBy)
+	}
+	for _, holder := range holders {
+		if disabled, err := isDisabled(ctx, holder); err != nil {
+			logger.WithFields(map[string]interface{}{"user_id": holder, "error": err}).Error("Could not look up the account for refresh")
+			return "", runtime.NewError("internal error", StatusInternalError)
+		} else if disabled {
+			logger.WithField("user_id", holder).Info("Device auth refresh refused: the account is disabled")
+			return "", runtime.NewError("invalid or expired refresh token", StatusUnauthenticated)
+		}
+	}
+
 	// Look up discord ID for new token vars
 	discordID, err := lookupDiscordID(ctx, userID.String())
 	if err != nil {
@@ -565,7 +649,7 @@ func deviceAuthRefresh(ctx context.Context, logger runtime.Logger, nk runtime.Na
 		discordID = ""
 	}
 
-	pair, err := mintDeviceAuthTokenPair(nk, userID.String(), username, discordID)
+	pair, err := mintImpersonationTokenPair(nk, userID.String(), username, discordID, impersonatedBy, exp)
 	if err != nil {
 		return "", err
 	}
@@ -593,6 +677,9 @@ func deviceAuthRefresh(ctx context.Context, logger runtime.Logger, nk runtime.Na
 //
 // Request payload: none ("" or "{}"). Response: same body as device/auth/refresh.
 func DeviceAuthIssueRpc(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
+	if err := refuseDisabledCaller(ctx, logger, db); err != nil {
+		return "", err
+	}
 	lookup := func(ctx context.Context, userID string) (string, error) {
 		return GetDiscordIDByUserID(ctx, db, userID)
 	}

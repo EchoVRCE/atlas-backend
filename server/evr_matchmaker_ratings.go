@@ -66,14 +66,14 @@ func (t RatedTeam) Ordinal() float64 {
 
 // NewRating creates a new rating with the specified parameters.
 // If z is 0, it uses the default Z value from service settings.
-// If mu is 0 or negative, it uses the default Mu value.
-// If sigma is 0 or negative, it calculates sigma as mu/z.
+// A sigma above 0 says that there is a rating, and mu is taken as it is: a rating can fall to 0 and below.
+// If sigma is 0 or negative, it calculates sigma as mu/z, and for a mu of 0 or less it uses the default Mu value.
 func NewRating[T int | int64 | float64](z, mu, sigma T) types.Rating {
 	r := NewDefaultRating()
 	if zInt, ok := any(z).(int); ok && zInt > 0 {
 		r.Z = zInt
 	}
-	if muFloat := float64(mu); muFloat > 0 {
+	if muFloat := float64(mu); muFloat > 0 || float64(sigma) > 0 {
 		r.Mu = muFloat
 	}
 	if sigmaFloat := float64(sigma); sigmaFloat > 0 {

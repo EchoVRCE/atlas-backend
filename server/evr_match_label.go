@@ -35,6 +35,12 @@ type reconnectReservation struct {
 	// uid + mid + a time window. See #585.
 	ID           string
 	DeferPenalty bool // Whether early quit penalty should be applied on expiry
+
+	// The seat on a game server that says when a player leaves it (evr_match_kept_seat.go).
+	Since    time.Time // When the player's connection was lost.
+	OnServer bool      // The game server still has the player: the seat is kept past Expiry.
+	Kept     bool      // It has been: Expiry is now the longest it is kept.
+	Freed    bool      // The game server said that the player left: this holds no seat any more.
 }
 
 type MatchLabel struct {
@@ -52,7 +58,7 @@ type MatchLabel struct {
 	GameState        *GameState   `json:"game_state,omitempty"` // The game state for the match.
 	GameStatus       GameStatus   `json:"game_status"`          // The current phase of the match.
 
-	TeamSize         int      `json:"team_size,omitempty"`    // The size of each team in arena/combat (4 for public arena and combat)
+	TeamSize         int      `json:"team_size,omitempty"`    // The size of each team in arena/combat (4 for public arena, 5 for public combat)
 	MaxSize          int      `json:"limit,omitempty"`        // The total lobby size limit (players + specs)
 	PlayerLimit      int      `json:"player_limit,omitempty"` // The number of players in the match (not including spectators).
 	RequiredFeatures []string `json:"features,omitempty"`     // The required features for the match.
@@ -85,6 +91,7 @@ type MatchLabel struct {
 	terminateTick        int64                           // The tick count at which the match will be shut down.
 	everEntrants         map[evr.EvrId]*EvrMatchPresence // Everybody who joined, as they last did; stored for a restart (evr_match_resume.go).
 	resumedEntrants      map[string]struct{}             // Sessions in presenceMap from before a restart, whose player is still in the match. map[sessionID]
+	leftServer           map[uuid.UUID]int32             // Entrants in presenceMap that the game server says have left it, and its code for why (evr_match_kept_seat.go).
 	goals                []*evr.MatchGoal                // The goals scored in the match.
 	matchSummarySent     bool                            // Whether the match summary has been sent.
 	preLockGameStatus    GameStatus                      // GameStatus before SignalLockSession set RoundClosing; restored by a combat unlock.
@@ -536,7 +543,7 @@ func (s *MatchLabel) RoleCount(role int) int {
 //
 // The whole-lobby gate counts reservations (OpenSlots subtracts
 // ReservationCount) but the per-role gate did not, and in public arena/combat
-// MaxSize (16) exceeds PlayerLimit (8) by the spectator headroom — so the
+// MaxSize (16) exceeds PlayerLimit (8, 10 in combat) by the spectator headroom — so the
 // whole-lobby gate is never binding there and the per-role gate is the only
 // one that decides. A reconnect reservation that the per-role gate cannot see
 // therefore protects nothing. See #584.
@@ -689,8 +696,11 @@ func (s *MatchLabel) rebuildCache() {
 	// Include reconnect reservations in the cache (holds slot for crashed players).
 	reconnectBySessionID := make(map[string]*reconnectReservation, len(s.reconnectReservations))
 	for uid, r := range s.reconnectReservations {
-		if r.Expiry.Before(time.Now()) {
+		if r.Expiry.Before(time.Now()) && !r.OnServer {
 			delete(s.reconnectReservations, uid)
+			continue
+		}
+		if r.Freed {
 			continue
 		}
 		presences = append(presences, r.Presence)
@@ -947,6 +957,25 @@ func (l *MatchLabel) RedactPlayerLocation() *MatchLabel {
 			redacted.Players[i] = p
 		}
 	}
+	return &redacted
+}
+
+// RedactServerLocation returns a copy of the label without the fields that say
+// where its game server is, on the network or on the map: the endpoint, the
+// endpoint id (the plain hash of the address), the geohash, the coordinates and
+// the ASN. The city, the region and the country stay: every member of the guild
+// sees them (createPublicMatchLabel).
+func (l *MatchLabel) RedactServerLocation() *MatchLabel {
+	if l == nil || l.GameServer == nil {
+		return l
+	}
+	redacted, server := *l, *l.GameServer
+	server.Endpoint = evr.Endpoint{}
+	server.EndpointID = ""
+	server.GeoHash = ""
+	server.Latitude, server.Longitude = 0, 0
+	server.ASNumber = 0
+	redacted.GameServer = &server
 	return &redacted
 }
 

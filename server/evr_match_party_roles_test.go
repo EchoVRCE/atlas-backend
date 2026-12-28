@@ -61,6 +61,8 @@ func TestPartySkipsMatchmaker(t *testing.T) {
 		{evr.ModeArenaPublic, 4, false},
 		{evr.ModeArenaPublic, 5, true},
 		{evr.ModeArenaPublic, 10, true},
+		{evr.ModeCombatPublic, 4, false},
+		{evr.ModeCombatPublic, 5, true}, // fits a combat team, but not a team the matchmaker forms
 		{evr.ModeCombatPublic, 10, true},
 		{evr.ModeSocialPublic, 10, false},
 	}

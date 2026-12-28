@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	combatFullMatchSize = 8
+	combatFullMatchSize = matchmakerTeamSize * 2 // what the matchmaker forms, not what a match holds
 
 	DefaultCombatEarlyStartMinPlayers  = 4
 	DefaultCombatEarlyStartMaxWaitSecs = 45

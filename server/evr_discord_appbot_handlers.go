@@ -698,7 +698,18 @@ func (d *DiscordAppBot) handleAllocateMatch(ctx context.Context, logger runtime.
 		Classification: classification,
 	}
 	queryAddon := ServiceSettings().Matchmaking.QueryAddons.Allocate
-	label, err := LobbyGameServerAllocate(ctx, logger, d.nk, allocatorGroupIDs, latestRTTs, settings, []string{regionCode}, false, true, queryAddon, nil)
+
+	// No region asked (empty or RegionDefault) means the best server of this guild in the default pool, as in
+	// handleCreateMatch. A region asked for by name is required; its server can be in any guild the user allocates in and
+	// need not be in the default pool.
+	var regions []string
+	regionAsked := regionCode != "" && regionCode != RegionDefault
+	if regionAsked {
+		regions = []string{regionCode}
+	} else {
+		allocatorGroupIDs = []string{groupID}
+	}
+	label, err := LobbyGameServerAllocate(ctx, logger, d.nk, allocatorGroupIDs, latestRTTs, settings, regions, !regionAsked, regionAsked, queryAddon, nil)
 	if err != nil {
 		// Check if this is a region fallback error
 		var regionErr ErrMatchmakingNoServersInRegion
@@ -710,7 +721,7 @@ func (d *DiscordAppBot) handleAllocateMatch(ctx context.Context, logger runtime.
 		if strings.Contains(err.Error(), "bad request: feature not supported") {
 			err = NewLobbyErrorf(BadRequest, "required features not supported")
 		}
-		logAllocateFailed(logger, err, settings)
+		logAllocateFailed(logger.WithField("region_asked", regionCode), err, settings)
 		return nil, 0, fmt.Errorf("failed to allocate game server: %w", err)
 	}
 
@@ -718,9 +729,16 @@ func (d *DiscordAppBot) handleAllocateMatch(ctx context.Context, logger runtime.
 }
 
 // logAllocateFailed writes the error and the settings as fields. The runtime's logger takes a format and its arguments:
-// zap fields handed to it are printed into the message.
+// zap fields handed to it are printed into the message. An error that says why no server was found adds its counts.
 func logAllocateFailed(logger runtime.Logger, err error, settings *MatchSettings) {
-	logger.WithFields(map[string]interface{}{"error": err, "settings": settings}).Warn("Failed to allocate game server")
+	fields := map[string]interface{}{"error": err, "settings": settings}
+	var reason ErrMatchmakingNoServerFound
+	if errors.As(err, &reason) {
+		fields["servers_in_guilds"] = reason.InGuilds
+		fields["servers_in_region"] = reason.InRegion
+		fields["servers_free"] = reason.Free
+	}
+	logger.WithFields(fields).Warn("Failed to allocate game server")
 }
 
 // handleCreateMatch allocates a match. aiDifficulty is the bots' difficulty for a private arena with bots, "" for none.

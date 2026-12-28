@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,5 +131,36 @@ func TestSessionsChannelManager_EmbedCreation(t *testing.T) {
 
 	if len(mainEmbed.Fields) == 0 {
 		t.Error("Expected embed to have fields")
+	}
+}
+
+// Everybody who can read the channel reads the post: it says where the server is, never its address.
+func TestSessionsChannelManager_EmbedHasNoAddress(t *testing.T) {
+	label := newLocationTestLabel(t)
+	label.Mode, label.StartTime = evr.ModeArenaPublic, time.Now()
+	endpointID := EncodeEndpointID(testLocServerIP)
+	label.GameServer.EndpointID = endpointID
+	embeds := func() string {
+		t.Helper()
+		embeds, components := (&SessionsChannelManager{}).createSessionEmbed(label, nil)
+		data, err := json.Marshal([]any{embeds, components})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, address := range []string{testLocServerIP, "10.0.0.9", ":6792", endpointID, testLocPlayerIP, testLocPlayerGeoHash} {
+			if strings.Contains(string(data), address) {
+				t.Errorf("the post has %q: %s", address, data)
+			}
+		}
+		return string(data)
+	}
+
+	if got, want := embeds(), testLocServerCity+", "+testLocServerRegion+", "+testLocServerCountry; !strings.Contains(got, want) {
+		t.Errorf("the post does not say where the server is, %q: %s", want, got)
+	}
+
+	label.GameServer = &GameServerPresence{Endpoint: label.GameServer.Endpoint} // not located
+	if got := embeds(); !strings.Contains(got, `"value":"Unknown"`) || strings.Contains(got, "Server Region") {
+		t.Errorf("a server that is not located: %s", got)
 	}
 }

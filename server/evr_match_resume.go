@@ -335,6 +335,7 @@ func (s *MatchLabel) dropResumedEntrant(sid string) {
 // SignalRemoveResumedEntrantPayload names a player who left the game server.
 type SignalRemoveResumedEntrantPayload struct {
 	EntrantID uuid.UUID `json:"entrant_id"`
+	Code      int32     `json:"code,omitempty"` // rtapi.LobbyEntrantRemovedMessage_Code
 }
 
 func (s *MatchLabel) removeResumedEntrant(entrantID uuid.UUID) bool {

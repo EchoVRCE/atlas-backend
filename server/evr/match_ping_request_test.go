@@ -164,6 +164,32 @@ func TestEndpoint_MarshalJSON_NilInternal(t *testing.T) {
 	}
 }
 
+func TestEndpoint_HostIDs(t *testing.T) {
+	ip := net.ParseIP
+	tests := []struct {
+		name       string
+		in         Endpoint
+		wantHost   string
+		wantPublic string
+	}{
+		{"both addresses", Endpoint{InternalIP: ip("10.0.0.1"), ExternalIP: ip("203.0.113.7"), Port: 6792}, "10.0.0.1:203.0.113.7", "203.0.113.7"},
+		{"another internal address and port", Endpoint{InternalIP: ip("10.0.0.2"), ExternalIP: ip("203.0.113.7"), Port: 6793}, "10.0.0.2:203.0.113.7", "203.0.113.7"},
+		{"no internal address", Endpoint{ExternalIP: ip("203.0.113.7"), Port: 6792}, ":203.0.113.7", "203.0.113.7"},
+		{"no external address", Endpoint{InternalIP: ip("10.0.0.1"), Port: 6792}, "10.0.0.1:", "10.0.0.1:"},
+		{"no address", Endpoint{}, ":", ":"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.in.GetHostID(); got != tc.wantHost {
+				t.Errorf("GetHostID() = %q, want %q", got, tc.wantHost)
+			}
+			if got := tc.in.GetPublicHostID(); got != tc.wantPublic {
+				t.Errorf("GetPublicHostID() = %q, want %q", got, tc.wantPublic)
+			}
+		})
+	}
+}
+
 // TestEndpoint_Stream_NilInternal covers issue #465: the wire encoder writes
 // 0.0.0.0 for a nil internal IP, and the encoded form round-trips to a
 // wire-valid endpoint (internal decodes back to 0.0.0.0, external + port

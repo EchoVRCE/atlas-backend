@@ -120,9 +120,10 @@ func keptLoginProfile(said *evr.LoginProfile) *evr.LoginProfile {
 }
 
 // storeLogin stores the login that session is about to be given, in the place of the last one of its device. One that
-// cannot be stored is given out all the same.
+// cannot be stored is given out all the same. One of an impersonated session is not stored: a socket can be given a login
+// back without the token it began with, and nothing would tell then that it is an impersonation.
 func (p *EvrPipeline) storeLogin(ctx context.Context, logger *zap.Logger, session *sessionWS, params *SessionParameters) {
-	if !ServiceSettings().RestoreLoginSessions {
+	if !ServiceSettings().RestoreLoginSessions || session.Vars()["impersonated_by"] != "" {
 		return
 	}
 	params.loginID = session.id

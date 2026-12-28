@@ -33,7 +33,7 @@ const (
 	// 1/20 (tau / perMatchNoise).
 	perMatchNoise = 6.0
 	// perMatchMinMu is the rating of somebody who never scores. It is above 0
-	// because a mu of 0 reads as "no rating" (NewRating).
+	// because without a sigma a mu of 0 reads as "no rating" (NewRating).
 	perMatchMinMu = 0.5
 	// perMatchMaxAverages caps one match, or a stored average, at this many
 	// times the average.

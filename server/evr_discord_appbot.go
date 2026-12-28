@@ -1951,6 +1951,7 @@ func (d *DiscordAppBot) RegisterSlashCommands() error {
 			if err := EVRProfileUpdate(ctx, nk, userID, md); err != nil {
 				return fmt.Errorf("failed to update account metadata: %w", err)
 			}
+			d.refreshPlayerInGame(userID)
 
 			return editInteractionResponse(s, i, fmt.Sprintf("Your jersey number has been set to %d", number))
 		},
@@ -2753,7 +2754,7 @@ func (d *DiscordAppBot) RegisterSlashCommands() error {
 			}
 
 			logger.WithField("label", label).Info("Match prepared")
-			return editInteractionResponse(s, i, fmt.Sprintf("Match prepared with label ```json\n%s\n```\nhttps://echo.taxi/spark://c/%s", label.GetLabelIndented(), strings.ToUpper(label.ID.UUID.String())))
+			return editInteractionResponse(s, i, fmt.Sprintf("Match prepared with label ```json\n%s\n```\nhttps://echo.taxi/spark://c/%s", label.RedactPlayerLocation().GetLabelIndented(), strings.ToUpper(label.ID.UUID.String())))
 		},
 		"show": func(ctx context.Context, logger runtime.Logger, s *discordgo.Session, i *discordgo.InteractionCreate, user *discordgo.User, member *discordgo.Member, userID string, groupID string) error {
 			options := i.ApplicationCommandData().Options
@@ -3562,10 +3563,20 @@ func (d *DiscordAppBot) RegisterSlashCommands() error {
 			if len(options) == 0 {
 				return editInteractionResponse(s, i, "No server selected.")
 			}
-			extIP := options[0].StringValue()
-			if extIP == "" {
+			choice := options[0].StringValue()
+			if choice == "" {
 				return editInteractionResponse(s, i, "No server selected.")
 			}
+
+			servers, err := guildGameServers(ctx, logger, nk, groupID)
+			if err != nil {
+				return fmt.Errorf("failed to list game servers: %w", err)
+			}
+			n := slices.IndexFunc(servers, func(s *GameServerAutocompleteData) bool { return blacklistChoiceID(s.ExternalIP) == choice })
+			if n < 0 {
+				return editInteractionResponse(s, i, "That server was not found. Pick one from the list.")
+			}
+			extIP, displayName := servers[n].ExternalIP, servers[n].DisplayName
 
 			bl := NewServerBlacklist()
 			if err := StorableRead(ctx, nk, userID, bl, true); err != nil {
@@ -3573,28 +3584,10 @@ func (d *DiscordAppBot) RegisterSlashCommands() error {
 			}
 
 			if _, exists := bl.Servers[extIP]; exists {
-				return editInteractionResponse(s, i, fmt.Sprintf("Server `%s` is already blacklisted.", extIP))
+				return editInteractionResponse(s, i, fmt.Sprintf("Server `%s` is already blacklisted.", displayName))
 			}
 
-			// Resolve a friendly display name by looking up the live server.
-			displayName := extIP
-			minSize, maxSize := 0, 100
-			query := fmt.Sprintf("+label.broadcaster.group_ids:/(%s)/ +label.broadcaster.region_codes:default", regexEscapeForBluge(groupID))
-			if matchList, err := nk.MatchList(ctx, MatchListLimit, true, "", &minSize, &maxSize, query); err == nil {
-				for _, m := range matchList {
-					label := MatchLabel{}
-					if err := json.Unmarshal([]byte(m.GetLabel().GetValue()), &label); err == nil && label.GameServer != nil {
-						if label.GameServer.Endpoint.ExternalIP.String() == extIP {
-							if loc := label.GameServer.Location(true); loc != "" {
-								displayName = loc
-							}
-							break
-						}
-					}
-				}
-			}
-
-			bl.Servers[extIP] = displayName
+			bl.Servers[extIP] = servers[n].Name
 			if err := StorableWrite(ctx, nk, userID, bl); err != nil {
 				return fmt.Errorf("failed to save blacklist: %w", err)
 			}
@@ -3606,8 +3599,8 @@ func (d *DiscordAppBot) RegisterSlashCommands() error {
 			if len(options) == 0 {
 				return editInteractionResponse(s, i, "No server selected.")
 			}
-			extIP := options[0].StringValue()
-			if extIP == "" {
+			choice := options[0].StringValue()
+			if choice == "" {
 				return editInteractionResponse(s, i, "No server selected.")
 			}
 
@@ -3619,11 +3612,17 @@ func (d *DiscordAppBot) RegisterSlashCommands() error {
 				return fmt.Errorf("failed to read blacklist: %w", err)
 			}
 
-			displayName, exists := bl.Servers[extIP]
+			displayName, exists := "", false
+			for extIP, name := range blacklistedServerNames(bl) {
+				if blacklistChoiceID(extIP) == choice {
+					displayName, exists = name, true
+					delete(bl.Servers, extIP)
+					break
+				}
+			}
 			if !exists {
 				return editInteractionResponse(s, i, "Server is not blacklisted.")
 			}
-			delete(bl.Servers, extIP)
 
 			if err := StorableWrite(ctx, nk, userID, bl); err != nil {
 				return fmt.Errorf("failed to save blacklist: %w", err)
@@ -4025,15 +4024,11 @@ func (d *DiscordAppBot) RegisterSlashCommands() error {
 				}
 				bl := loadUserBlacklist(ctx, d.nk, userID)
 				removeChoices := make([]*discordgo.ApplicationCommandOptionChoice, 0, len(bl.Servers))
-				for extIP, displayName := range bl.Servers {
-					name := fmt.Sprintf("%s [%s]", displayName, extIP)
-					if displayName == extIP {
-						name = extIP
-					}
+				for extIP, name := range blacklistedServerNames(bl) {
 					if partial == "" || strings.Contains(strings.ToLower(name), partial) {
 						removeChoices = append(removeChoices, &discordgo.ApplicationCommandOptionChoice{
 							Name:  name,
-							Value: extIP,
+							Value: blacklistChoiceID(extIP),
 						})
 					}
 				}
@@ -4838,7 +4833,8 @@ func (d *DiscordAppBot) canShutdownMatch(ctx context.Context, userID string, lab
 	return gg.IsEnforcer(userID), nil
 }
 
-// presentRegionFallbackOptions presents the user with fallback region options when matchmaking fails
+// presentRegionFallbackOptions presents the user with fallback region options when matchmaking fails.
+// Its commands have been answered with a deferred response by then, and Discord takes no second one: it edits that.
 func (d *DiscordAppBot) presentRegionFallbackOptions(s *discordgo.Session, i *discordgo.InteractionCreate, fallbackInfo *RegionFallbackInfo, _ string, region string, _ evr.Symbol, _ evr.Symbol, _ time.Time) error {
 	if fallbackInfo == nil {
 		return errors.New("no fallback info provided")
@@ -4857,12 +4853,10 @@ func (d *DiscordAppBot) presentRegionFallbackOptions(s *discordgo.Session, i *di
 		},
 	}
 
-	return s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Embeds: []*discordgo.MessageEmbed{embed},
-		},
+	_, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{
+		Embeds: &[]*discordgo.MessageEmbed{embed},
 	})
+	return err
 }
 
 // getSkipDeferredACKCommands returns a map of command names that should skip sending a deferred response.

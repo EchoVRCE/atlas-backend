@@ -49,9 +49,13 @@ func isTabletPartyAction(in evr.Message) bool {
 }
 
 // applyTabletPartyGroup is the ProcessRequest hook: for a tablet party action by a known user it sets
-// the party group. It never fails the action; an error is logged as a Warn and dropped.
+// the party group. It never fails the action; an error is logged as a Warn and dropped. Declining an invite
+// leaves the group alone: a no is not using the tablet's party.
 func applyTabletPartyGroup(ctx context.Context, logger *zap.Logger, nk runtime.NakamaModule, userID uuid.UUID, in evr.Message) {
 	if !isTabletPartyAction(in) || userID.IsNil() {
+		return
+	}
+	if answer, ok := in.(*evr.SNSPartyRespondToInviteRequest); ok && answer.Param == 0 {
 		return
 	}
 	if err := setPartyGroupTablet(ctx, logger, nk, userID.String()); err != nil {

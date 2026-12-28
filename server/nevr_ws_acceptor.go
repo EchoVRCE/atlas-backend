@@ -61,7 +61,7 @@ func NewNEVRSocketWsAcceptor(logger *zap.Logger, config Config, sessionRegistry 
 		} else {
 			// JWT token authentication for regular clients
 			userID, username, vars, expiry, tokenID, _, ok = parseToken([]byte(config.GetSession().EncryptionKey), token)
-			if !ok || !sessionCache.IsValidSession(userID, expiry, tokenID) {
+			if !ok || isRefreshTokenVars(vars) || !sessionCache.IsValidSession(userID, expiry, tokenID) {
 				http.Error(w, "Missing or invalid token", 401)
 				return
 			}

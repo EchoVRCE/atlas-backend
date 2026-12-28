@@ -114,6 +114,7 @@ func TestCombatEarlyStart(t *testing.T) {
 		{name: "still learning: eight start at once", entries: solos(8), watched: time.Hour, want: "[8]"},
 		{name: "guilds are never mixed", entries: mixed(), want: "[]"},
 		{name: "eight start at once", entries: solos(8), fans: 10, want: "[8]"},
+		{name: "twelve queued: eight start, and the four left", entries: solos(12), want: "[8 4]"},
 		{name: "with reservations on", edit: func(s *GlobalMatchmakingSettings) { s.EnableTicketReservation = true }, entries: solos(4), want: "[4]"},
 	}
 	for _, tt := range tests {

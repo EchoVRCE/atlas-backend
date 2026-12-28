@@ -34,7 +34,11 @@ const (
 	StatGroupCombat MatchStatGroup = "combat"
 
 	DefaultPublicArenaTeamSize  = 4
-	DefaultPublicCombatTeamSize = 4
+	DefaultPublicCombatTeamSize = 5
+
+	// matchmakerTeamSize is the team size the matchmaker forms, in public arena and public combat alike. A public combat
+	// match has a fifth seat on each team, which backfill fills.
+	matchmakerTeamSize = 4
 
 	// Defaults for public arena matches
 	DefaultPublicArenaRoundDuration = 480 * time.Second
@@ -547,7 +551,7 @@ func (m *EvrMatch) MatchJoinAttempt(ctx context.Context, logger runtime.Logger, 
 	// Ensure the match has enough slots available.
 	// Reconnecting users can reclaim their own reconnect reservation slot.
 	availableSlots := state.OpenSlots()
-	if reconnectReservation != nil {
+	if reconnectReservation != nil && !reconnectReservation.Freed {
 		availableSlots++
 	}
 	if availableSlots < len(meta.Presences()) {
@@ -617,6 +621,15 @@ func (m *EvrMatch) MatchJoinAttempt(ctx context.Context, logger runtime.Logger, 
 		open.Blue, _ = state.OpenSlotsByRole(evr.TeamBlue)
 		open.Orange, _ = state.OpenSlotsByRole(evr.TeamOrange)
 		open.Spectator, _ = state.OpenSlotsByRole(evr.TeamSpectator)
+		if state.Mode == evr.ModeCombatPublic {
+			// A party too big for the matchmaker is seated as evenly as in teams of four, and uses a fifth seat only when
+			// it needs one: 8 play 4v4, not 5v3. Never at the price of a member's seat on a team.
+			party := len(meta.Presences())
+			seats := max(matchmakerTeamSize, (party+1)/2)
+			if blue, orange := min(open.Blue, seats), min(open.Orange, seats); blue+orange >= party {
+				open.Blue, open.Orange = blue, orange
+			}
+		}
 		roles, overflow, ok := partyRolePlan(meta.Presence.RoleAlignment, open, len(meta.Reservations))
 		if !ok {
 			restoreReconnectReservation()
@@ -1024,6 +1037,11 @@ func (m *EvrMatch) MatchLeave(ctx context.Context, logger runtime.Logger, db *sq
 					ID:           reservationID,
 					DeferPenalty: state.Mode == evr.ModeArenaPublic && !state.GameState.IsMatchOver() && mp.IsPlayer(),
 				}
+				// A dropped connection takes a player off the match stream, where only the game server's report that they
+				// are there puts them. Somebody whose join ran out instead was never reported, and never will be as gone.
+				if p.GetReason() == runtime.PresenceReasonDisconnect {
+					state.awaitServer(state.reconnectReservations[mp.GetUserId()])
+				}
 				if err := SetNextMatchID(ctx, nk, mp.GetUserId(), state.ID, TeamIndex(mp.RoleAlignment), ""); err != nil {
 					logger.WithField("error", err).Warn("Failed to set next match ID for crashed player")
 				}
@@ -1278,6 +1296,7 @@ func (m *EvrMatch) MatchLeave(ctx context.Context, logger runtime.Logger, db *sq
 				}
 			}
 
+			delete(state.leftServer, mp.EntrantID)
 			delete(state.presenceMap, p.GetSessionId())
 			delete(state.presenceByEvrID, mp.EvrID)
 			delete(state.joinTimestamps, p.GetSessionId())
@@ -1539,12 +1558,22 @@ func (m *EvrMatch) MatchLoop(ctx context.Context, logger runtime.Logger, db *sql
 
 	for id, rr := range state.reconnectReservations {
 		if time.Now().After(rr.Expiry) {
-			delete(state.reconnectReservations, id)
 			updateLabel = true
-			logger.WithFields(map[string]any{
-				"uid":            rr.UserID,
-				"reservation_id": rr.ID,
-			}).Info("Reconnect reservation expired.")
+			if rr.Kept {
+				delete(state.reconnectReservations, id)
+				state.logSeat(logger, rr).Warn("No word from the game server that the player left. Seat freed.")
+				continue
+			}
+			if rr.OnServer {
+				rr.Kept, rr.Expiry = true, rr.Since.Add(maxKeptSeat)
+				state.logSeat(logger, rr).Info("Game server still has the player. Seat kept.")
+			} else {
+				delete(state.reconnectReservations, id)
+				logger.WithFields(map[string]any{
+					"uid":            rr.UserID,
+					"reservation_id": rr.ID,
+				}).Info("Reconnect reservation expired.")
+			}
 
 			if err := DeleteJoinDirective(ctx, nk, rr.UserID); err != nil {
 				logger.WithField("error", err).Warn("Failed to delete expired join directive")
@@ -1584,6 +1613,9 @@ func (m *EvrMatch) MatchLoop(ctx context.Context, logger runtime.Logger, db *sql
 						eqconfig.LastEarlyQuitMatchID = state.ID
 						if err := StorableWrite(ctx, nk, rr.UserID, eqconfig); err != nil {
 							logger.WithField("error", err).Warn("Failed to write early quitter config for deferred penalty")
+						} else if sessions := evrSessionRegistry(nk); sessions != nil && rr.Presence != nil {
+							// As after a voluntary leave (MatchLeave): a player who then stays offline is forgiven.
+							go CheckAndStrikeEarlyQuitIfLoggedOut(context.Background(), logger, nk, db, sessions, rr.UserID, rr.Presence.GetSessionId(), 5*time.Minute)
 						}
 						charged = true
 					}
@@ -2390,7 +2422,7 @@ func (m *EvrMatch) MatchSignal(ctx context.Context, logger runtime.Logger, db *s
 		if err := json.Unmarshal(signal.Payload, &payload); err != nil {
 			return state, SignalResponse{Message: fmt.Sprintf("failed to unmarshal resumed entrant: %v", err)}.String()
 		}
-		if !state.removeResumedEntrant(payload.EntrantID) {
+		if !state.removeResumedEntrant(payload.EntrantID) && !state.entrantLeftServer(logger, payload.EntrantID, payload.Code) {
 			return state, SignalResponse{Success: true}.String()
 		}
 

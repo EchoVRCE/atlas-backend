@@ -164,43 +164,40 @@ func BeforeDeleteStorageObjectsHook(ctx context.Context, logger runtime.Logger, 
 	return in, nil
 }
 
-// BeforeListMatchesHook is a hook that runs before listing matches.
+// BeforeListMatchesHook refuses a listing that searches on an address, a place or
+// a login's id (privateMatchFields) unless the caller has Global Private Data
+// Access. It changes nothing in the request; what each caller sees of the matches
+// found is AfterListMatchesHook's.
 func BeforeListMatchesHook(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, in *api.ListMatchesRequest) (*api.ListMatchesRequest, error) {
-	if in == nil {
-		return nil, nil
+	refusal := checkMatchQuery(in.GetQuery().GetValue())
+	if refusal == nil && in.GetLabel().GetValue() != "" {
+		refusal = errPrivateMatchField("label") // It is compared with the whole label.
+	}
+	if refusal == nil {
+		return in, nil
 	}
 
-	// TODO: Probably better to just restrict the matches that are returned.
-	in.Limit = wrapperspb.Int32(min(in.GetLimit().GetValue(), 100)) // Enforce a maximum limit of 100 matches.
-	// Set the default values for the request.
-	in.Label = nil                           // Clear the label to prevent any filtering by label.
-	in.Authoritative = wrapperspb.Bool(true) // Set authoritative to false to allow listing all matches.
-
-	vars, err := intents.SessionVarsFromRuntimeContext(ctx)
-	if err != nil {
-		logger.Error("Failed to parse session variables from context", zap.Error(err))
-		return nil, err
+	if userID, _ := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string); userID != "" {
+		privileged, err := callerHasPrivateDataAccess(ctx, db, userID)
+		if err != nil {
+			return nil, runtime.NewError("failed to check private data access", StatusInternalError)
+		}
+		if privileged {
+			return in, nil
+		}
 	}
+	return nil, refusal
+}
 
-	// Append restrictions to the query
-	var query string
-	if in.GetQuery() != nil {
-		query = in.GetQuery().GetValue()
+// registerMatchListHooks puts the two hooks around the match listing.
+func registerMatchListHooks(initializer runtime.Initializer) error {
+	if err := initializer.RegisterBeforeListMatches(BeforeListMatchesHook); err != nil {
+		return fmt.Errorf("unable to register BeforeListMatches hook: %w", err)
 	}
-
-	if !vars.Intents.Matches {
-		// No limits
-	} else if vars.Intents.GuildMatches {
-		// Limit to guild matches only (including private matches).
-		// TODO: Implement filtering logic to limit results to guild matches only, including private matches.
-	} else {
-		// Limit to public matches only.
-		query = query + ` +label.mode:public`
+	if err := initializer.RegisterAfterListMatches(AfterListMatchesHook); err != nil {
+		return fmt.Errorf("unable to register AfterListMatches hook: %w", err)
 	}
-
-	in.Query = &wrapperspb.StringValue{Value: query}
-	// Otherwise, we return an empty response.
-	return in, nil
+	return nil
 }
 
 // RestrictAPIFunctionAccess denies client access to an upstream endpoint by
@@ -368,18 +365,31 @@ func registerAPIGuards(initializer runtime.Initializer) error {
 //   - Global operators can see client IPs
 //   - Player location (client IPs, geohashes) is shown only to global operators and members of
 //     Global Private Data Access; everyone else gets RedactPlayerLocation()
+//   - Where a game server is (endpoint id, geohash, coordinates, ASN) is shown to the same
+//     callers; everyone else gets RedactServerLocation()
 //   - Public match label data is available for any guild the user is a member of
 //   - Suspended users see no match data except for servers they run
+//
+// The API drops an after-hook's error and sends the answer as the hook left it, so
+// the matches are taken out of it first: when this fails, none is sent. When only
+// the guilds' roles cannot be read, the user is taken to be suspended in his guilds.
 func AfterListMatchesHook(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, out *api.MatchList, in *api.ListMatchesRequest) error {
 	if out == nil || len(out.Matches) == 0 {
 		return nil
 	}
+	matches := out.Matches
+	out.Matches = nil
 
 	// Get user ID from context
 	userID, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
 	if !ok || userID == "" {
 		// No user context - return minimal data
-		return filterMatchesForAnonymous(out)
+		public := &api.MatchList{Matches: matches}
+		if err := filterMatchesForAnonymous(public); err != nil {
+			return err
+		}
+		out.Matches = public.Matches
+		return nil
 	}
 
 	// Get session vars for permission checks
@@ -428,20 +438,23 @@ func AfterListMatchesHook(ctx context.Context, logger runtime.Logger, db *sql.DB
 	if len(groupIDs) > 0 {
 		ggs, err := GuildGroupsLoad(ctx, nk, groupIDs)
 		if err != nil {
-			logger.Warn("Failed to load guild groups", zap.Error(err))
-		} else {
-			for _, gg := range ggs {
-				guildGroups[gg.ID().String()] = gg
-				if gg.IsSuspended(userID, nil) {
-					suspendedGroupIDs[gg.ID().String()] = true
-				}
+			// Without them it is not known where the user is suspended: take it that he is in all of his guilds.
+			logger.Error("Failed to load guild groups", zap.Error(err))
+			for _, gid := range groupIDs {
+				suspendedGroupIDs[gid] = true
+			}
+		}
+		for _, gg := range ggs {
+			guildGroups[gg.ID().String()] = gg
+			if gg.IsSuspended(userID, nil) {
+				suspendedGroupIDs[gg.ID().String()] = true
 			}
 		}
 	}
 
 	// Filter each match based on permissions
-	filteredMatches := make([]*api.Match, 0, len(out.Matches))
-	for _, match := range out.Matches {
+	filteredMatches := make([]*api.Match, 0, len(matches))
+	for _, match := range matches {
 		filteredMatch := filterMatchForUser(match, userID, isGlobalOperator, hasPrivateDataAccess, guildGroups, suspendedGroupIDs, memberGroupIDs)
 		if filteredMatch != nil {
 			filteredMatches = append(filteredMatches, filteredMatch)
@@ -529,17 +542,18 @@ func filterMatchForUser(match *api.Match, userID string, isGlobalOperator, hasPr
 	// Can see the server endpoint only if global operator
 	canSeeClientIPs := isGlobalOperator
 
-	// Can see player location (client IPs, geohashes) only if global operator
-	// or in the Global Private Data Access group.
-	canSeePlayerLocation := isGlobalOperator || hasPrivateDataAccess
+	// Can see player location (client IPs, geohashes) and server location
+	// (endpoint id, geohash, coordinates, ASN) only if global operator or in
+	// the Global Private Data Access group.
+	canSeeLocation := isGlobalOperator || hasPrivateDataAccess
 
 	// Create filtered label based on permissions
 	var labelJSON []byte
 	var err error
 	if canSeeFullData {
 		filteredLabel := createFullMatchLabel(label, canSeeClientIPs)
-		if !canSeePlayerLocation {
-			filteredLabel = filteredLabel.RedactPlayerLocation()
+		if !canSeeLocation {
+			filteredLabel = filteredLabel.RedactPlayerLocation().RedactServerLocation()
 		}
 		labelJSON, err = json.Marshal(filteredLabel)
 	} else if isMember || label.IsPublic() {

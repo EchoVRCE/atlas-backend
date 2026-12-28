@@ -28,7 +28,11 @@ func shouldFollowerFindOrCreateSocial(mode evr.Symbol) bool {
 }
 
 // lobbyJoinSessionRequest is a request to join a specific existing session.
-func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session *sessionWS, lobbyParams *LobbySessionParameters) error {
+func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session *sessionWS, lobbyParams *LobbySessionParameters) (findErr error) {
+
+	// First, so that it is undone last: a newer find of this session waits for it.
+	ctx, endFind := beginFind(ctx, logger, session.id)
+	defer endFind()
 
 	startTime := time.Now()
 	entrantSessionIDs := []uuid.UUID{session.id}
@@ -100,9 +104,34 @@ func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session
 		return NewLobbyError(BadRequest, fmt.Sprintf("`%s` is an invalid mode for matchmaking.", lobbyParams.Mode.String()))
 	}
 
+	// A moderator lockout (/lockout) keeps the player out of public matchmaking until it ends, whatever the
+	// early-quit ladder settings: the client shows the countdown but still sends the find. It is checked before
+	// a party member follows the leader; the members on a party's ticket are checked in addTicket.
+	if lobbyParams.Mode == evr.ModeArenaPublic || lobbyParams.Mode == evr.ModeCombatPublic {
+		if left := p.moderatorLockoutLeft(ctx, lobbyParams.UserID.String()); left > 0 {
+			return moderatorLockoutError(left)
+		}
+	}
+
 	// Cancel matchmaking after the timeout.
 	ctx, cancel := context.WithTimeoutCause(ctx, lobbyParams.MatchmakingTimeout, ErrMatchmakingTimeout)
 	defer cancel()
+
+	defer func() {
+		if findErr == nil {
+			return
+		}
+		// Whatever error the end of the context surfaced as, the client is told
+		// that the search ran out, or nothing if it was cancelled.
+		if ctx.Err() != nil {
+			findErr = context.Cause(ctx)
+		}
+		// The search is over: the player no longer counts as searching. A
+		// cancelled one was left by the player, or a newer find has its place.
+		if !errors.Is(findErr, context.Canceled) {
+			_ = LeaveMatchmakingStream(logger, session)
+		}
+	}()
 
 	// Join the "matchmaking" status stream
 	if err := JoinMatchmakingStream(logger, session, lobbyParams); err != nil {
@@ -293,17 +322,6 @@ func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session
 		logger.Debug("Lobby find complete", zap.String("group_id", lobbyParams.GroupID.String()), zap.Int("party_size", lobbyParams.GetPartySize()), zap.String("mode", lobbyParams.Mode.String()), zap.Int("role", lobbyParams.Role), zap.Bool("leader", isLeader), zap.Int("duration", int(time.Since(startTime).Seconds())))
 	}()
 
-	// A moderator lockout (/lockout) keeps the player out of public matchmaking until it ends, whatever the
-	// early-quit ladder settings: the client shows the countdown but still sends the find.
-	if lobbyParams.Mode == evr.ModeArenaPublic || lobbyParams.Mode == evr.ModeCombatPublic {
-		eqState := NewEarlyQuitPlayerState()
-		if err := StorableRead(ctx, p.nk, lobbyParams.UserID.String(), eqState, false); err == nil {
-			if left := eqState.moderatorLockoutLeft(time.Now()); left > 0 {
-				return moderatorLockoutError(left)
-			}
-		}
-	}
-
 	// Check latency to active game servers.
 	if err := p.CheckServerPing(ctx, logger, session, lobbyParams.GroupID.String()); err != nil {
 		return fmt.Errorf("failed to check server ping: %w", err)
@@ -311,7 +329,10 @@ func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session
 
 	if !lobbyParams.CurrentMatchID.IsNil() {
 		// Sometimes the client doesn't respond to the ping request, so delay for a few seconds.
-		<-time.After(3 * time.Second)
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+		}
 	}
 	serviceSettings := ServiceSettings()
 	if lobbyParams.Mode == evr.ModeArenaPublic && lobbyParams.EarlyQuitPenaltyLevel > 0 && serviceSettings.Matchmaking.EnableEarlyQuitPenalty {
@@ -383,11 +404,26 @@ func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session
 	// A party bigger than a team gets a match of its own at once: the matchmaker cannot split a ticket
 	// across both teams. partyRolePlan seats it (both teams, then the stands).
 	if partySkipsMatchmaker(lobbyParams.Mode, len(entrants)) {
+		for _, entrant := range entrants {
+			if left := p.moderatorLockoutLeft(ctx, entrant.GetUserId()); left > 0 {
+				return partyLockoutError(left)
+			}
+		}
 		return p.lobbyCreateForParty(ctx, logger, lobbyParams, entrants...)
 	}
 
 	// Arena and Combat lobbies use the matchmaker (backfill is handled by the matchmaker process)
 	return p.lobbyMatchMakeWithFallback(ctx, logger, session, lobbyParams, lobbyGroup, entrants...)
+}
+
+// searchEnd is what a search returns when its context is done: the timeout when
+// its time ran out, nothing when it was cancelled. Only an error is answered to
+// the client, and without an answer it goes on showing the search.
+func searchEnd(ctx context.Context) error {
+	if err := context.Cause(ctx); errors.Is(err, ErrMatchmakingTimeout) {
+		return err
+	}
+	return nil
 }
 
 // moderatorLockoutError refuses a find during a moderator lockout. The code must not be KickedFromLobbyGroup (nor
@@ -396,6 +432,24 @@ func (p *EvrPipeline) lobbyFind(ctx context.Context, logger *zap.Logger, session
 // The client also ignores a second failure for the same find, so a "kicked" cannot be followed by a reset.
 func moderatorLockoutError(left time.Duration) error {
 	return NewLobbyErrorf(ServerIsLocked, "You are locked out of matchmaking for %s", FormatDuration(left))
+}
+
+// partyLockoutError refuses a party's search during a member's moderator lockout, with the same code.
+func partyLockoutError(left time.Duration) error {
+	return NewLobbyErrorf(ServerIsLocked, "A party member is locked out of matchmaking for %s", FormatDuration(left))
+}
+
+// moderatorLockoutLeft reads how long a moderator's lockout still keeps the player out of public matchmaking;
+// 0 when there is none, or none can be read.
+func (p *EvrPipeline) moderatorLockoutLeft(ctx context.Context, userID string) time.Duration {
+	if p.nk.db == nil {
+		return 0
+	}
+	eqState := NewEarlyQuitPlayerState()
+	if err := StorableRead(ctx, p.nk, userID, eqState, false); err != nil {
+		return 0
+	}
+	return eqState.moderatorLockoutLeft(time.Now())
 }
 
 func (p *EvrPipeline) configureParty(ctx context.Context, logger *zap.Logger, session *sessionWS, lobbyParams *LobbySessionParameters) (*LobbyGroup, []uuid.UUID, bool, error) {
@@ -570,6 +624,7 @@ func (p *EvrPipeline) monitorMatchmakingStream(ctx context.Context, logger *zap.
 	// - LobbyJoinEntrants (when player joins a match)
 	// - lobbyPendingSessionCancel (when player explicitly cancels)
 	// - JoinMatchmakingStream (when player re-queues, it cleans up old streams)
+	// - lobbyFind (when the find ends with an error, a timeout included)
 
 	stream := lobbyParams.MatchmakingStream()
 	const checkInterval = 1 * time.Second

@@ -368,6 +368,14 @@ func (d *DiscordAppBot) loadoutAutocompleteService() *LoadoutAutocompleteService
 	return svc
 }
 
+// refreshPlayerInGame gives a look that a command has just saved to the player's running game (evr_profile_live.go), as
+// the asset site does. Their next lobby shows the others what the login holds, so without this it waited for a restart.
+func (d *DiscordAppBot) refreshPlayerInGame(userID string) {
+	if gonk, ok := d.nk.(*RuntimeGoNakamaModule); ok {
+		go RefreshPlayerProfile(context.Background(), gonk, userID)
+	}
+}
+
 func (d *DiscordAppBot) handleLoadoutCommand(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, userID string) error {
 	data := i.ApplicationCommandData()
 	if len(data.Options) == 0 {
@@ -408,6 +416,7 @@ func (d *DiscordAppBot) handleLoadoutCommand(ctx context.Context, s *discordgo.S
 		if err := EVRProfileUpdate(ctx, d.nk, userID, profile); err != nil {
 			return fmt.Errorf("failed to apply loadout: %w", err)
 		}
+		d.refreshPlayerInGame(userID)
 		return editInteractionResponse(s, i, fmt.Sprintf("Applied loadout `%s`.", name))
 
 	case "store":
@@ -479,6 +488,7 @@ func (d *DiscordAppBot) handleLoadoutCommand(ctx context.Context, s *discordgo.S
 		if err := EVRProfileUpdate(ctx, d.nk, userID, profile); err != nil {
 			return fmt.Errorf("failed to set loadout slot: %w", err)
 		}
+		d.refreshPlayerInGame(userID)
 
 		response := fmt.Sprintf("Set `%s` to `%s`.", slot, value)
 		if !isUnlocked {

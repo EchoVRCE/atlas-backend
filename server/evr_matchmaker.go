@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base32"
@@ -29,6 +31,27 @@ func EncodeEndpointID(ip string) string {
 	// Use base32 encoding (alphanumeric, case-insensitive) and take first 8 chars
 	encoded := base32.StdEncoding.EncodeToString(hash[:])
 	return strings.ToLower(encoded[:8])
+}
+
+// saltedEndpointIDKey is drawn at start and never leaves the process.
+var saltedEndpointIDKey = func() []byte {
+	key := make([]byte, 32)
+	rand.Read(key)
+	return key
+}()
+
+// serverScoresPurpose is the purpose of the ids in a server/scores answer.
+const serverScoresPurpose = "server/scores"
+
+// SaltedEndpointID names a game server to someone who may not know its address.
+// EncodeEndpointID does not do for that: it is the plain hash of an address, and
+// every IPv4 address can be hashed and compared. The same server has the same id
+// until the next restart, for one purpose: what is shown with an id in one place
+// (a town, a player's scores) cannot be tied to the id of another place.
+func SaltedEndpointID(purpose, ip string) string {
+	mac := hmac.New(sha256.New, saltedEndpointIDKey)
+	mac.Write([]byte(purpose + "\x00" + ip))
+	return strings.ToLower(base32.StdEncoding.EncodeToString(mac.Sum(nil)[:15]))
 }
 
 // isNilPresence returns true for a nil interface value or an interface
@@ -214,9 +237,9 @@ func (m *SkillBasedMatchmaker) EvrMatchmakerFn(ctx context.Context, logger runti
 	candidates, matches, filterCounts, predictions, combatDecisions = m.processPotentialMatchesWith(ctx, nk, logger, entries)
 
 	// For combat mode, prefer backfilling into existing open matches over
-	// creating new ones. Only build a new match when no open combat matches
-	// exist — otherwise leave the tickets in the queue for the periodic
-	// backfill system, which handles pair-wise joining and team balance.
+	// creating new ones. Only build a new match when no open combat match is
+	// short of a full 4v4 — otherwise leave the tickets in the queue for the
+	// periodic backfill system, which handles pair-wise joining and team balance.
 	if modestr == evr.ModeCombatPublic.String() && len(matches) > 0 && nk != nil {
 		query := fmt.Sprintf("+label.open:T +label.mode:%s +label.group_id:%s",
 			evr.ModeCombatPublic.String(),
@@ -427,11 +450,13 @@ func (m *SkillBasedMatchmaker) EvrMatchmakerFn(ctx context.Context, logger runti
 }
 
 // combatHasOpenSlots returns true if any of the listed matches are open and
-// have at least one available player slot. Used by the combat backfill-first
-// path to decide whether new match creation should be deferred.
+// have fewer players than the matchmaker puts in a match. Used by the combat
+// backfill-first path to decide whether new match creation should be deferred.
+// The fifth seats of a 4v4 defer nothing: backfill still fills them, but they
+// are too few to keep eight waiting players from a match of their own.
 func combatHasOpenSlots(matches []*MatchLabelMeta) bool {
 	for _, m := range matches {
-		if m.State != nil && m.State.Open && m.State.OpenPlayerSlots() > 0 {
+		if m.State != nil && m.State.Open && m.State.OpenPlayerSlots() > max(0, m.State.PlayerLimit-combatFullMatchSize) {
 			return true
 		}
 	}

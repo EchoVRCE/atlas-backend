@@ -267,6 +267,9 @@ func LobbyJoinEntrants(logger *zap.Logger, matchRegistry MatchRegistry, tracker 
 		// The lobby was genuinely over capacity despite the player holding a valid slot
 		// reservation. This is a consistency violation — log at ERROR so it is visible.
 		err = NewLobbyError(ServerIsFull, "lobby full: reservation violated — lobby was over capacity despite a valid slot reservation")
+	case reason == ErrJoinRejectReasonLobbyFull.Error():
+		// Worded as below. The reason is wrapped, so that a full match can be told from the other refusals (isFullMatchError).
+		err = fmt.Errorf("%w: %w", LobbyErrJoinNotAllowed, ErrJoinRejectReasonLobbyFull)
 	case !allowed:
 		// Wrap the base error with the specific reason provided by JoinAttempt
 		err = fmt.Errorf("%w: %s", LobbyErrJoinNotAllowed, reason)
@@ -354,6 +357,10 @@ func LobbyJoinEntrants(logger *zap.Logger, matchRegistry MatchRegistry, tracker 
 		}
 
 		return fmt.Errorf("failed to join match: %w", err)
+	}
+
+	if params, ok := LoadParams(sessionCtx); ok {
+		params.fullMatches.seated(label.ID.UUID)
 	}
 
 	if isNew {

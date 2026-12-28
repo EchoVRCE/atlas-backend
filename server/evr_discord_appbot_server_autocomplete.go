@@ -178,18 +178,136 @@ func isRegionPrivileged(ctx context.Context, db *sql.DB, nk runtime.NakamaModule
 	return gg.IsEnforcer(userID), nil
 }
 
-// GameServerAutocompleteData holds per-server display info for discord autocomplete
+// GameServerAutocompleteData holds per-server display info for discord autocomplete.
+// The external IP is not shown to anybody: a choice's value is its blacklistChoiceID.
 type GameServerAutocompleteData struct {
 	ExternalIP  string
-	DisplayName string
+	Name        string // gameServerDisplayName
+	DisplayName string // the name, told apart from the others in the list
 	Ping        int
 }
 
 func (g GameServerAutocompleteData) Description() string {
 	if g.Ping > 0 {
-		return fmt.Sprintf("%s -- %dms [%s]", g.DisplayName, g.Ping, g.ExternalIP)
+		return fmt.Sprintf("%s -- %dms", g.DisplayName, g.Ping)
 	}
-	return fmt.Sprintf("%s [%s]", g.DisplayName, g.ExternalIP)
+	return g.DisplayName
+}
+
+// gameServerDisplayName is a server's location, region and operator.
+func gameServerDisplayName(server *GameServerPresence, operator string) string {
+	// Discord takes 100 characters in a choice; tellServersApart and the ping add to the name.
+	const maxLength = 80
+
+	name := server.Location(true)
+	region := server.DefaultRegion
+	if region == RegionDefault {
+		region = ""
+	}
+	switch {
+	case name == "" && region == "":
+		name = "Unknown location"
+	case name == "":
+		name = region
+	case region != "":
+		name = fmt.Sprintf("%s (%s)", name, region)
+	}
+	if operator != "" {
+		name = fmt.Sprintf("%s [%s]", name, operator)
+	}
+	if runes := []rune(name); len(runes) > maxLength {
+		name = string(runes[:maxLength])
+	}
+	return name
+}
+
+// guildGameServers returns the game servers that host for the group, one for each external IP.
+func guildGameServers(ctx context.Context, logger runtime.Logger, nk runtime.NakamaModule, groupID string) ([]*GameServerAutocompleteData, error) {
+	minSize := 0
+	maxSize := 100
+	query := fmt.Sprintf("+label.broadcaster.group_ids:/(%s)/ +label.broadcaster.region_codes:default", regexEscapeForBluge(groupID))
+	matches, err := nk.MatchList(ctx, MatchListLimit, true, "", &minSize, &maxSize, query)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]*GameServerPresence)
+	operatorIDs := make([]string, 0)
+	for _, m := range matches {
+		label := MatchLabel{}
+		if err := json.Unmarshal([]byte(m.GetLabel().GetValue()), &label); err != nil {
+			continue
+		}
+		if label.GameServer == nil {
+			continue
+		}
+		extIP := label.GameServer.Endpoint.ExternalIP.String()
+		if _, exists := seen[extIP]; exists {
+			continue
+		}
+		seen[extIP] = label.GameServer
+		if id := label.GameServer.OperatorID; !id.IsNil() && !slices.Contains(operatorIDs, id.String()) {
+			operatorIDs = append(operatorIDs, id.String())
+		}
+	}
+
+	operators := make(map[string]string, len(operatorIDs))
+	if len(operatorIDs) > 0 {
+		users, err := nk.UsersGetId(ctx, operatorIDs, nil)
+		if err != nil {
+			logger.WithField("error", err).Warn("Failed to get the operators of the game servers")
+		}
+		for _, user := range users {
+			operators[user.GetId()] = user.GetUsername()
+		}
+	}
+
+	names := make(map[string]string, len(seen))
+	for extIP, server := range seen {
+		names[extIP] = gameServerDisplayName(server, operators[server.OperatorID.String()])
+	}
+	displayNames := tellServersApart(names)
+	servers := make([]*GameServerAutocompleteData, 0, len(seen))
+	for extIP, name := range names {
+		servers = append(servers, &GameServerAutocompleteData{ExternalIP: extIP, Name: name, DisplayName: displayNames[extIP]})
+	}
+	return servers, nil
+}
+
+// blacklistChoiceID is what the lists of the two blacklist commands submit for a server.
+func blacklistChoiceID(extIP string) string {
+	return SaltedEndpointID("blacklist-server", extIP)
+}
+
+// tellServersApart puts the start of its id behind the name of each server that
+// shares it with another. Both maps are by external IP.
+func tellServersApart(names map[string]string) map[string]string {
+	count := make(map[string]int, len(names))
+	for _, name := range names {
+		count[name]++
+	}
+	apart := make(map[string]string, len(names))
+	for extIP, name := range names {
+		if count[name] > 1 {
+			name = fmt.Sprintf("%s #%s", name, blacklistChoiceID(extIP)[:6])
+		}
+		apart[extIP] = name
+	}
+	return apart
+}
+
+// blacklistedServerNames are the names that the blacklisted servers were stored
+// with, told apart, by external IP. A server without a location used to be stored
+// with its address for a name.
+func blacklistedServerNames(bl *ServerBlacklist) map[string]string {
+	names := make(map[string]string, len(bl.Servers))
+	for extIP, name := range bl.Servers {
+		if name == "" || strings.Contains(name, extIP) {
+			name = "Unknown location"
+		}
+		names[extIP] = name
+	}
+	return tellServersApart(names)
 }
 
 // autocompleteGameServers returns individual game servers for the given group,
@@ -203,41 +321,12 @@ func (d *DiscordAppBot) autocompleteGameServers(ctx context.Context, logger runt
 
 	rtts := latencyHistory.AverageRTTs(true)
 
-	minSize := 0
-	maxSize := 100
-	query := fmt.Sprintf("+label.broadcaster.group_ids:/(%s)/ +label.broadcaster.region_codes:default", regexEscapeForBluge(groupID))
-	matches, err := d.nk.MatchList(ctx, MatchListLimit, true, "", &minSize, &maxSize, query)
+	servers, err := guildGameServers(ctx, logger, d.nk, groupID)
 	if err != nil {
 		return nil, err
 	}
-
-	seen := make(map[string]*GameServerAutocompleteData)
-	for _, m := range matches {
-		label := MatchLabel{}
-		if err := json.Unmarshal([]byte(m.GetLabel().GetValue()), &label); err != nil {
-			continue
-		}
-		if label.GameServer == nil {
-			continue
-		}
-		extIP := label.GameServer.Endpoint.ExternalIP.String()
-		if _, exists := seen[extIP]; exists {
-			continue
-		}
-		displayName := label.GameServer.Location(true)
-		if displayName == "" {
-			displayName = extIP
-		}
-		seen[extIP] = &GameServerAutocompleteData{
-			ExternalIP:  extIP,
-			DisplayName: displayName,
-			Ping:        rtts[extIP],
-		}
-	}
-
-	servers := make([]*GameServerAutocompleteData, 0, len(seen))
-	for _, s := range seen {
-		servers = append(servers, s)
+	for _, s := range servers {
+		s.Ping = rtts[s.ExternalIP]
 	}
 
 	slices.SortFunc(servers, func(a, b *GameServerAutocompleteData) int {
@@ -255,14 +344,14 @@ func (d *DiscordAppBot) autocompleteGameServers(ctx context.Context, logger runt
 		if a.Ping > b.Ping {
 			return 1
 		}
-		return 0
+		return strings.Compare(a.DisplayName, b.DisplayName)
 	})
 
 	choices := make([]*discordgo.ApplicationCommandOptionChoice, 0, len(servers))
 	for _, s := range servers {
 		choices = append(choices, &discordgo.ApplicationCommandOptionChoice{
 			Name:  s.Description(),
-			Value: s.ExternalIP,
+			Value: blacklistChoiceID(s.ExternalIP),
 		})
 	}
 	return choices, nil

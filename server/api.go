@@ -516,7 +516,18 @@ func parseBearerAuth(hmacSecretByte []byte, auth string) (userID uuid.UUID, user
 	if !strings.HasPrefix(auth, prefix) {
 		return
 	}
-	return parseToken(hmacSecretByte, auth[len(prefix):])
+	userID, username, vars, exp, tokenId, issuedAt, ok = parseToken(hmacSecretByte, auth[len(prefix):])
+	if ok && isRefreshTokenVars(vars) {
+		return uuid.Nil, "", nil, 0, "", 0, false
+	}
+	return
+}
+
+// isRefreshTokenVars reports whether these are the vars of a refresh token of the device flow. It is signed with the key
+// of the access tokens and lives for 30 days, but it is meant for device/auth/refresh alone: the API, the RPCs and the
+// sockets refuse it as a Bearer.
+func isRefreshTokenVars(vars map[string]string) bool {
+	return vars["refresh"] == "true"
 }
 
 func parseToken(hmacSecretByte []byte, tokenString string) (userID uuid.UUID, username string, vars map[string]string, exp int64, tokenId string, issuedAt int64, ok bool) {

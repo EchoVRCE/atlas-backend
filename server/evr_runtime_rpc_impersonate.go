@@ -45,10 +45,21 @@ type ImpersonateGuild struct {
 // ImpersonateRPC generates session and refresh tokens for a target user,
 // allowing a global developer to impersonate them for debugging.
 // Permission: Global Developers only (enforced via RPC registration).
+//
+// Refused for an impersonated session: the caller is then the impersonated
+// account, so the new tokens would name that one and not the developer, and
+// would start another eight hours.
 func ImpersonateRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk runtime.NakamaModule, payload string) (string, error) {
 	callerID, ok := ctx.Value(runtime.RUNTIME_CTX_USER_ID).(string)
 	if !ok || callerID == "" {
 		return "", runtime.NewError("User ID not found in context", StatusUnauthenticated)
+	}
+	if err := refuseDisabledCaller(ctx, logger, db); err != nil {
+		return "", err
+	}
+	vars, _ := ctx.Value(runtime.RUNTIME_CTX_VARS).(map[string]string)
+	if vars["impersonated_by"] != "" {
+		return "", runtime.NewError("an impersonated session cannot impersonate", StatusPermissionDenied)
 	}
 
 	var request ImpersonateRequest
@@ -75,6 +86,9 @@ func ImpersonateRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk r
 	account, err := nk.AccountGetId(ctx, targetUserID)
 	if err != nil || account == nil {
 		return "", runtime.NewError("User not found", StatusNotFound)
+	}
+	if account.GetDisableTime() != nil {
+		return "", runtime.NewError("User account is disabled", StatusPermissionDenied)
 	}
 
 	username := account.User.Username

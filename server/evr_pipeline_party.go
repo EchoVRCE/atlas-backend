@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,17 +33,25 @@ type snsPartyInviteList struct {
 }
 
 // Add stores an invite. An inviter has one invite at a time: a newer one (from their new party, or the
-// same party again) replaces the older, whose party may be gone.
+// same party again) replaces the older, whose party may be gone. Another member's invite to the same party
+// stays: the player's game was sent both, and they may answer either.
 func (l *snsPartyInviteList) Add(inv *snsPartyInvite) {
 	l.Lock()
 	defer l.Unlock()
 	kept := l.invites[:0]
 	for _, old := range l.invites {
-		if old.InviterUID != inv.InviterUID && old.PartyUUID != inv.PartyUUID {
+		if old.InviterUID != inv.InviterUID {
 			kept = append(kept, old)
 		}
 	}
 	l.invites = append(kept, inv)
+}
+
+// Remove drops the one invite.
+func (l *snsPartyInviteList) Remove(inv *snsPartyInvite) {
+	l.Lock()
+	defer l.Unlock()
+	l.invites = slices.DeleteFunc(l.invites, func(old *snsPartyInvite) bool { return old == inv })
 }
 
 func (l *snsPartyInviteList) RemoveByParty(partyUUID uuid.UUID) {
@@ -547,7 +556,7 @@ func (p *EvrPipeline) snsPartyInvite(ctx context.Context, logger *zap.Logger, se
 	})
 }
 
-// snsPartyLockRequest locks the party (prevents new joins).
+// snsPartyLockRequest locks the party (prevents new joins; owner only).
 func (p *EvrPipeline) snsPartyLockRequest(ctx context.Context, logger *zap.Logger, session *sessionWS, in evr.Message) error {
 	params, ok := LoadParams(ctx)
 	var partyUUID uuid.UUID
@@ -563,9 +572,10 @@ func (p *EvrPipeline) snsPartyLockRequest(ctx context.Context, logger *zap.Logge
 		return SendEVRMessages(session, false, &evr.SNSPartyLockFailure{ErrorCode: 1})
 	}
 
-	ph.Lock()
-	ph.Open = false
-	ph.Unlock()
+	if err := ph.SetOpen(session.ID().String(), p.node, false); err != nil {
+		logger.Info("Party lock refused", zap.Error(err))
+		return SendEVRMessages(session, false, &evr.SNSPartyLockFailure{ErrorCode: 2})
+	}
 	p.friendPresencePartyChanged(ctx, logger, session.UserID(), partyUUID, "party_lock")
 
 	snsID := params.currentSNSPartyID
@@ -576,7 +586,7 @@ func (p *EvrPipeline) snsPartyLockRequest(ctx context.Context, logger *zap.Logge
 	return SendEVRMessages(session, false, &evr.SNSPartyLockSuccess{PartyID: snsID})
 }
 
-// snsPartyUnlockRequest unlocks the party (allows joins).
+// snsPartyUnlockRequest unlocks the party (allows joins; owner only).
 func (p *EvrPipeline) snsPartyUnlockRequest(ctx context.Context, logger *zap.Logger, session *sessionWS, in evr.Message) error {
 	params, ok := LoadParams(ctx)
 	var partyUUID uuid.UUID
@@ -592,9 +602,10 @@ func (p *EvrPipeline) snsPartyUnlockRequest(ctx context.Context, logger *zap.Log
 		return SendEVRMessages(session, false, &evr.SNSPartyUnlockFailure{ErrorCode: 1})
 	}
 
-	ph.Lock()
-	ph.Open = true
-	ph.Unlock()
+	if err := ph.SetOpen(session.ID().String(), p.node, true); err != nil {
+		logger.Info("Party unlock refused", zap.Error(err))
+		return SendEVRMessages(session, false, &evr.SNSPartyUnlockFailure{ErrorCode: 2})
+	}
 	p.friendPresencePartyChanged(ctx, logger, session.UserID(), partyUUID, "party_unlock")
 
 	snsID := params.currentSNSPartyID
@@ -639,6 +650,10 @@ func (p *EvrPipeline) snsPartyKickRequest(ctx context.Context, logger *zap.Logge
 		return SendEVRMessages(session, false, &evr.SNSPartyKickFailure{ErrorCode: 1})
 	}
 	p.recordPartyLeave(logger, partyUUID, targetUserID)
+	// An invite they still hold ends with the kick: the leader's would let them back into a locked party.
+	if invites, ok := p.snsPartyInvites.Load(targetUserID); ok {
+		invites.RemoveByParty(partyUUID)
+	}
 
 	snsID := params.currentSNSPartyID
 	targetAccountID, _ := p.resolveUserIDToAccountID(ctx, targetUserID)
@@ -818,8 +833,9 @@ func (p *EvrPipeline) snsPartyRespondToInviteRequest(ctx context.Context, logger
 		inviteList.RUnlock()
 	}
 
-	if invite == nil {
-		// Fall back: use the newest invite.
+	if invite == nil && inviterUserID == uuid.Nil {
+		// Fall back: the game names nobody we know, so use the newest invite. A known inviter with no
+		// invite left is a miss: the newest is somebody else's, perhaps to another party.
 		inviteList.RLock()
 		if n := len(inviteList.invites); n > 0 {
 			invite = inviteList.invites[n-1]
@@ -835,20 +851,25 @@ func (p *EvrPipeline) snsPartyRespondToInviteRequest(ctx context.Context, logger
 	partyUUID := invite.PartyUUID
 	snsPartyID := invite.SNSPartyID
 
-	// Remove the invite regardless of accept/reject.
-	inviteList.RemoveByParty(partyUUID)
-
 	if msg.Param == 0 {
-		// Reject — just remove the invite (already done).
+		// Reject — just remove this invite: another member's to the same party can still be accepted.
+		inviteList.Remove(invite)
 		return nil
 	}
 
+	// An accept uses up every invite to the party.
+	inviteList.RemoveByParty(partyUUID)
+
 	// Accept — join the party. The player stays in their current party until this one admits them.
-	autoJoin, err := p.nk.partyRegistry.PartyJoinRequest(ctx, partyUUID, p.node, &Presence{
-		ID:     PresenceID{Node: p.node, SessionID: session.ID()},
-		UserID: session.UserID(),
-		Meta:   PresenceMeta{Username: session.Username()},
-	})
+	var autoJoin bool
+	err := ErrPartyNotFound
+	if ph, found := p.nk.partyRegistry.Get(partyUUID); found {
+		autoJoin, err = ph.JoinInvited(&Presence{
+			ID:     PresenceID{Node: p.node, SessionID: session.ID()},
+			UserID: session.UserID(),
+			Meta:   PresenceMeta{Username: session.Username()},
+		}, invite.InviterUID.String())
+	}
 	if err != nil {
 		logger.Info("Party join via invite failed", zap.Error(err))
 		return SendEVRMessages(session, false, &evr.SNSPartyJoinFailure{PartyID: snsPartyID, ErrorCode: partyJoinFailureCode(err)})

@@ -1,9 +1,11 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"slices"
@@ -35,6 +37,8 @@ const (
 	RTTSignificantDifferenceMs     = 50
 	ServerRatingExcludeValue       = -999
 	MatchAllocateLimit             = 500 // the same for an allocation: a free server past it is never found
+	maxOtherRegions                = 5   // the regions named to a caller whose region no server has
+	FailedPrepareLifetime          = time.Hour
 )
 
 // Builds the match after the matchmaker has created it
@@ -47,6 +51,8 @@ type LobbyBuilder struct {
 	matchRegistry   MatchRegistry
 	tracker         Tracker
 	metrics         Metrics
+
+	building map[string]bool // the sessions whose match is being built (holdPlayers), under the builder's lock
 
 	mapQueue          map[evr.Symbol][]evr.Symbol // map[mode][]level
 	postMatchBackfill *PostMatchmakerBackfill
@@ -71,6 +77,7 @@ func NewLobbyBuilder(logger *zap.Logger, nk runtime.NakamaModule, sessionRegistr
 		tracker:         tracker,
 		metrics:         metrics,
 
+		building: make(map[string]bool),
 		mapQueue: make(map[evr.Symbol][]evr.Symbol),
 	}
 
@@ -88,58 +95,17 @@ func (b *LobbyBuilder) SetSkillBasedMatchmaker(sbmm *SkillBasedMatchmaker) {
 }
 
 func (b *LobbyBuilder) handleMatchedEntries(entries [][]*MatchmakerEntry) {
+	// One match after the other, in the order of the round. A match that finds no free game server goes on waiting for
+	// one beside the others, and a match that fails takes no other with it.
 	for _, entrants := range entries {
-		// Save entrants before buildMatch may modify them in-place.
-		saved := make([]*MatchmakerEntry, len(entrants))
-		copy(saved, entrants)
-
-		if _, err := b.buildMatch(b.logger, entrants); err != nil {
-			b.logger.With(zap.Any("entries", entries)).Error("Failed to build match", zap.Error(err))
-			// Reinsert the matched entries back into the matchmaker so the
-			// players aren't left in limbo — their tickets were already removed
-			// from the index before handleMatchedEntries was called.
-			if mm := globalMatchmaker.Load(); mm != nil {
-				byTicket := make(map[string][]*MatchmakerEntry)
-				for _, e := range saved {
-					byTicket[e.Ticket] = append(byTicket[e.Ticket], e)
-				}
-				extracts := make([]*MatchmakerExtract, 0, len(byTicket))
-				for ticket, entries := range byTicket {
-					presences := make([]*MatchmakerPresence, len(entries))
-					for i, e := range entries {
-						presences[i] = e.Presence
-					}
-					isParty := entries[0].PartyId != ""
-					sid := entries[0].Presence.SessionId
-					if isParty {
-						sid = "" // party tickets use PartyId, not SessionID
-					}
-					// Use a wildcard query for reinserted tickets. The original
-					// query is not stored on MatchmakerEntry — it is only on
-					// MatchmakerIndex. The EVR processor applies game_mode,
-					// division, and other filters downstream regardless.
-					extracts = append(extracts, &MatchmakerExtract{
-						Ticket:            ticket,
-						Presences:         presences,
-						SessionID:         sid,
-						PartyId:           entries[0].PartyId,
-						Query:             "*",
-						MinCount:          2,
-						MaxCount:          100,
-						CountMultiple:     2,
-						StringProperties:  entries[0].StringProperties,
-						NumericProperties: entries[0].NumericProperties,
-						Count:             len(entries),
-						Intervals:         0, // reset so it gets a full lifetime
-						CreatedAt:         time.Now().UTC().UnixNano(),
-						Node:              entries[0].Presence.Node,
-					})
-				}
-				if err := mm.Insert(extracts); err != nil {
-					b.logger.Error("Failed to reinsert matchmaker entries after build failure", zap.Error(err))
-				}
-			}
-			return
+		waits, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			b.buildOrReinsert(entrants, sync.OnceFunc(func() { close(waits) }))
+		}()
+		select {
+		case <-waits:
+		case <-done:
 		}
 	}
 
@@ -151,6 +117,107 @@ func (b *LobbyBuilder) handleMatchedEntries(entries [][]*MatchmakerEntry) {
 		// Run backfill immediately after matchmaker (not a periodic run)
 		go b.runPostMatchmakerBackfill(false)
 	}
+}
+
+// buildOrReinsert builds one match of a round, or puts its players back into the matchmaker. onWait is called when the match
+// has to wait for a game server.
+func (b *LobbyBuilder) buildOrReinsert(entrants []*MatchmakerEntry, onWait func()) {
+	// Save entrants before buildMatch may modify them in-place.
+	saved := make([]*MatchmakerEntry, len(entrants))
+	copy(saved, entrants)
+
+	if _, err := b.buildMatch(b.logger, entrants, onWait); err != nil {
+		b.logger.With(zap.Any("entries", entrants)).Error("Failed to build match", zap.Error(err))
+		// Reinsert the matched entries back into the matchmaker so the
+		// players aren't left in limbo — their tickets were already removed
+		// from the index before handleMatchedEntries was called.
+		if mm := globalMatchmaker.Load(); mm != nil {
+			byTicket := make(map[string][]*MatchmakerEntry)
+			for _, e := range saved {
+				byTicket[e.Ticket] = append(byTicket[e.Ticket], e)
+			}
+			extracts := make([]*MatchmakerExtract, 0, len(byTicket))
+			for ticket, entries := range byTicket {
+				if !b.goesBack(mm, entries) {
+					continue
+				}
+				presences := make([]*MatchmakerPresence, len(entries))
+				for i, e := range entries {
+					presences[i] = e.Presence
+				}
+				isParty := entries[0].PartyId != ""
+				sid := entries[0].Presence.SessionId
+				if isParty {
+					sid = "" // party tickets use PartyId, not SessionID
+				}
+				// Use a wildcard query for reinserted tickets. The original
+				// query is not stored on MatchmakerEntry — it is only on
+				// MatchmakerIndex. The EVR processor applies game_mode,
+				// division, and other filters downstream regardless.
+				extracts = append(extracts, &MatchmakerExtract{
+					Ticket:            ticket,
+					Presences:         presences,
+					SessionID:         sid,
+					PartyId:           entries[0].PartyId,
+					Query:             "*",
+					MinCount:          2,
+					MaxCount:          100,
+					CountMultiple:     2,
+					StringProperties:  entries[0].StringProperties,
+					NumericProperties: entries[0].NumericProperties,
+					Count:             len(entries),
+					Intervals:         0, // reset so it gets a full lifetime
+					CreatedAt:         time.Now().UTC().UnixNano(),
+					Node:              entries[0].Presence.Node,
+				})
+			}
+			if err := mm.Insert(extracts); err != nil {
+				b.logger.Error("Failed to reinsert matchmaker entries after build failure", zap.Error(err))
+			}
+		}
+	}
+}
+
+// holdPlayers marks the players of a match as being matched. It fails if one of them already is: a match can wait a minute
+// for a game server while the searches of its players go on, so the next rounds make a match of the same players again, and
+// each of those would take a game server too.
+func (b *LobbyBuilder) holdPlayers(entrants []*MatchmakerEntry) error {
+	b.Lock()
+	defer b.Unlock()
+	if slices.ContainsFunc(entrants, func(e *MatchmakerEntry) bool { return b.building[e.Presence.GetSessionId()] }) {
+		return fmt.Errorf("a player is in another match that is being built")
+	}
+	for _, e := range entrants {
+		b.building[e.Presence.GetSessionId()] = true
+	}
+	return nil
+}
+
+func (b *LobbyBuilder) releasePlayers(entrants []*MatchmakerEntry) {
+	b.Lock()
+	defer b.Unlock()
+	for _, e := range entrants {
+		delete(b.building, e.Presence.GetSessionId())
+	}
+}
+
+// goesBack reports whether the ticket of a match that was not built is put back into the matchmaker: one of its players still
+// searches, and none of them has another match being built or a newer ticket of their own search.
+func (b *LobbyBuilder) goesBack(mm *LocalMatchmaker, players []*MatchmakerEntry) bool {
+	b.Lock()
+	defer b.Unlock()
+	mm.Lock()
+	defer mm.Unlock()
+	searching := false
+	stream := PresenceStream{Mode: StreamModeMatchmaking, Subject: uuid.FromStringOrNil(players[0].StringProperties["group_id"])}
+	for _, p := range players {
+		sid := p.Presence.GetSessionId()
+		if b.building[sid] || len(mm.sessionTickets[sid]) > 0 {
+			return false
+		}
+		searching = searching || b.tracker.GetLocalBySessionIDStreamUserID(uuid.FromStringOrNil(sid), stream, uuid.FromStringOrNil(p.Presence.GetUserId())) != nil
+	}
+	return searching
 }
 
 // startPeriodicBackfill starts a goroutine that periodically runs backfill
@@ -460,7 +527,7 @@ func (b *LobbyBuilder) rankEndpointsByAverageLatency(entrants []*MatchmakerEntry
 				}
 			}
 		}
-		meanRTT := sum / float64(len(entrants))
+		meanRTT := sum / float64(len(latenciesByTeam)) // over the players who have measured this server
 
 		// If any party member exceeds the MaxServerRTT threshold, use the max RTT
 		// instead of the mean. This prevents selecting a server that would pass for
@@ -609,8 +676,8 @@ func repairSplitTicketTeams(logger *zap.Logger, teams [2][]*MatchmakerEntry) ([2
 	}
 }
 
-func (b *LobbyBuilder) buildMatch(logger *zap.Logger, entrants []*MatchmakerEntry) (matchID *MatchID, err error) {
-	// Build matches one at a time.
+// buildMatch builds one match. onWait is called each time no game server is free for it, before the wait for one.
+func (b *LobbyBuilder) buildMatch(logger *zap.Logger, entrants []*MatchmakerEntry, onWait ...func()) (matchID *MatchID, err error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -627,6 +694,10 @@ func (b *LobbyBuilder) buildMatch(logger *zap.Logger, entrants []*MatchmakerEntr
 	if err != nil {
 		return nil, fmt.Errorf("failed to determine group ID from entrants: %w", err)
 	}
+	if err := b.holdPlayers(entrants); err != nil {
+		return nil, err
+	}
+	defer b.releasePlayers(entrants)
 
 	// Divide the entrants into two equal-sized teams
 	// The matchmaker returns balanced teams in the candidate array:
@@ -734,6 +805,9 @@ func (b *LobbyBuilder) buildMatch(logger *zap.Logger, entrants []*MatchmakerEntr
 		label, err = LobbyGameServerAllocate(ctx, NewRuntimeGoLogger(logger), b.nk, []string{groupID.String()}, meanRTTByExtIP, settings, nil, true, false, queryAddon, builderExcludeList)
 		if err != nil || label == nil {
 			logger.Error("Failed to allocate game server.", zap.Error(err))
+			for _, fn := range onWait {
+				fn()
+			}
 			<-time.After(ServerAllocationRetrySeconds * time.Second)
 			continue
 		}
@@ -795,6 +869,10 @@ func (b *LobbyBuilder) buildMatch(logger *zap.Logger, entrants []*MatchmakerEntr
 
 	for p := range succeededCh {
 		successful = append(successful, p)
+		// The tickets the player's search added while the match waited for a game server: the next round is not to use them.
+		if mm := globalMatchmaker.Load(); mm != nil {
+			_ = mm.RemoveSessionAll(p.GetSessionId())
+		}
 	}
 
 	tags := map[string]string{
@@ -954,6 +1032,10 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 	for _, region := range regions {
 		regionSet[region] = struct{}{}
 	}
+	groupSet := make(map[string]struct{}, len(groupIDs))
+	for _, groupID := range groupIDs {
+		groupSet[groupID] = struct{}{}
+	}
 
 	// Get the list of matches
 	matches, err := nk.MatchList(ctx, MatchAllocateLimit, true, "", nil, nil, query)
@@ -962,13 +1044,13 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 	}
 
 	if len(matches) == 0 {
-		return nil, ErrMatchmakingNoAvailableServers
+		return nil, noServerFoundError(ctx, logger, nk, groupIDs, regions, requireDefaultRegion, requireRegion)
 	}
 
 	// Create a slice containing the match labels
 	var (
 		availableServers    = make([]*MatchLabel, 0, len(matches))
-		activeCountByHostID = make(map[string]int, len(matches))
+		activeCountByHostID = make(map[string]int, len(matches)) // by public address
 	)
 	for _, match := range matches {
 		label := &MatchLabel{}
@@ -982,18 +1064,18 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 		if label.LobbyType == UnassignedLobby {
 			availableServers = append(availableServers, label)
 		} else {
-			activeCountByHostID[label.GameServer.Endpoint.GetHostID()]++
+			activeCountByHostID[label.GameServer.Endpoint.GetPublicHostID()]++
 		}
 	}
 
 	if len(availableServers) == 0 {
-		return nil, ErrMatchmakingNoAvailableServers
+		return nil, noServerFoundError(ctx, logger, nk, groupIDs, regions, requireDefaultRegion, requireRegion)
 	}
 
 	indexes := make([]labelIndex, 0, len(availableServers))
 	for _, label := range availableServers {
 		extIP := label.GameServer.Endpoint.ExternalIP.String()
-		hostID := label.GameServer.Endpoint.GetHostID()
+		hostID := label.GameServer.Endpoint.GetPublicHostID()
 
 		if serverExcluded(extIP, label.GameServer.Username, globalSettings.ServerSelection.ExcludeList, additionalExcludeList) {
 			continue
@@ -1052,6 +1134,8 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 			ActiveCount:       activeCountByHostID[hostID],
 			IsRegionMatch:     regionMatch,
 			IsHighLatency:     isHighLatency,
+			Preference:        countRequested(groupSet, label.GameServer.GroupIDs) + countRequested(regionSet, label.GameServer.RegionCodes),
+			LastFailedPrepare: failedPrepares.last(label.ID, time.Now()),
 		})
 	}
 
@@ -1118,6 +1202,7 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 		attempts++
 		label, err = LobbyPrepareSession(ctx, nk, index.Label.ID, settings)
 		if err != nil {
+			failedPrepares.add(index.Label.ID, time.Now())
 			logger.WithFields(map[string]any{
 				"mid": index.Label.ID.UUID.String(),
 				"err": err,
@@ -1137,7 +1222,60 @@ func LobbyGameServerAllocate(ctx context.Context, logger runtime.Logger, nk runt
 		return nil, NewInvalidLevelError()
 	}
 
-	return nil, ErrMatchmakingNoAvailableServers
+	return nil, noServerFoundError(ctx, logger, nk, groupIDs, regions, requireDefaultRegion, requireRegion)
+}
+
+// noServerFoundError is the error of an allocation that found no server for its match: an ErrMatchmakingNoServerFound
+// in a ServerFindFailed LobbyError. It lists the servers of the guild groups again, whatever their region, and counts
+// them. When they cannot be listed it is ErrMatchmakingNoAvailableServers, which gives no reason.
+func noServerFoundError(ctx context.Context, logger runtime.Logger, nk runtime.NakamaModule, groupIDs, regions []string, requireDefaultRegion, requireRegion bool) error {
+	query := fmt.Sprintf("+label.broadcaster.group_ids:%s", Query.CreateMatchPattern(groupIDs))
+	matches, err := nk.MatchList(ctx, MatchAllocateLimit, true, "", nil, nil, query)
+	if err != nil {
+		logger.WithField("error", err).Warn("Failed to count the game servers of a failed allocation")
+		return ErrMatchmakingNoAvailableServers
+	}
+
+	reason := ErrMatchmakingNoServerFound{DefaultPool: requireDefaultRegion, Guilds: len(groupIDs)}
+	if requireRegion {
+		reason.Regions = regions
+	}
+	others := make(map[string]int)
+	for _, match := range matches {
+		label := &MatchLabel{}
+		if err := json.Unmarshal([]byte(match.GetLabel().GetValue()), label); err != nil || label.GameServer == nil {
+			continue
+		}
+		reason.InGuilds++
+
+		codes := label.GameServer.RegionCodes
+		if requireDefaultRegion && !slices.Contains(codes, RegionDefault) {
+			continue
+		}
+		if len(reason.Regions) > 0 && !slices.ContainsFunc(codes, func(code string) bool { return slices.Contains(reason.Regions, code) }) {
+			// Only the codes of the server's place, as the region autocomplete shows: the others are its server ID and
+			// the words its host typed.
+			for _, code := range label.GameServer.LocationRegionCodes() {
+				if code != "" && slices.Contains(codes, code) {
+					others[code]++
+				}
+			}
+			continue
+		}
+		reason.InRegion++
+		if label.LobbyType == UnassignedLobby {
+			reason.Free++
+		}
+	}
+
+	if reason.NoneMatch() && len(others) > 0 {
+		// The regions most of the servers have, first.
+		names := slices.SortedFunc(maps.Keys(others), func(a, b string) int {
+			return cmp.Or(cmp.Compare(others[b], others[a]), strings.Compare(a, b))
+		})
+		reason.OtherRegions = names[:min(len(names), maxOtherRegions)]
+	}
+	return NewLobbyErrorf(ServerFindFailed, "%w", reason)
 }
 
 type labelIndex struct {
@@ -1149,6 +1287,8 @@ type labelIndex struct {
 	IsPriorityForMode bool
 	ActiveCount       int
 	IsRegionMatch     bool
+	Preference        int       // how many of the requested guilds and regions, "default" included, the server has
+	LastFailedPrepare time.Time // zero if there is none
 }
 
 func sortLabelIndexes(labels []labelIndex) {
@@ -1207,7 +1347,7 @@ func sortLabelIndexes(labels []labelIndex) {
 			}
 		}
 
-		// Sort by the number of active game servers
+		// Sort by the number of active game servers on the same public address
 		if a.ActiveCount < b.ActiveCount {
 			return -1
 		}
@@ -1216,6 +1356,85 @@ func sortLabelIndexes(labels []labelIndex) {
 			return 1
 		}
 
-		return 0
+		// Sort by how many of the requested guilds and regions the server has
+		if a.Preference > b.Preference {
+			return -1
+		}
+
+		if a.Preference < b.Preference {
+			return 1
+		}
+
+		// Sort by how long the server has waited for a match, the longest first
+		return compareWaitingSince(a.waitingSince(), b.waitingSince())
 	})
+}
+
+// waitingSince is when the match the server waits in was created, or zero if that is not known. A server that refused a
+// match waits from then on, so that it is not the first to be tried at every allocation.
+func (l labelIndex) waitingSince() time.Time {
+	if l.Label == nil || l.Label.CreatedAt.IsZero() {
+		return time.Time{}
+	}
+	if l.LastFailedPrepare.After(l.Label.CreatedAt) {
+		return l.LastFailedPrepare
+	}
+	return l.Label.CreatedAt
+}
+
+// countRequested returns how many of the requested values a server has.
+func countRequested[T any](requested map[string]struct{}, has []T) int {
+	found := make(map[string]struct{}, len(has))
+	for _, v := range has {
+		s := fmt.Sprint(v)
+		if _, ok := requested[s]; ok {
+			found[s] = struct{}{}
+		}
+	}
+	return len(found)
+}
+
+// failedPrepares has the parked matches whose prepare failed within FailedPrepareLifetime.
+var failedPrepares = failedPrepareTimes{at: make(map[MatchID]time.Time)}
+
+type failedPrepareTimes struct {
+	sync.Mutex
+	at map[MatchID]time.Time
+}
+
+// add records a failure, and forgets the ones that are too old.
+func (f *failedPrepareTimes) add(id MatchID, now time.Time) {
+	f.Lock()
+	defer f.Unlock()
+	for other, at := range f.at {
+		if now.Sub(at) >= FailedPrepareLifetime {
+			delete(f.at, other)
+		}
+	}
+	f.at[id] = now
+}
+
+// last returns when the match last failed, or zero if it did not or that is too long ago.
+func (f *failedPrepareTimes) last(id MatchID, now time.Time) time.Time {
+	f.Lock()
+	defer f.Unlock()
+	at, ok := f.at[id]
+	if !ok || now.Sub(at) >= FailedPrepareLifetime {
+		return time.Time{}
+	}
+	return at
+}
+
+// compareWaitingSince orders the earlier time first, and an unknown one last.
+func compareWaitingSince(a, b time.Time) int {
+	switch {
+	case a.IsZero() && b.IsZero():
+		return 0
+	case a.IsZero():
+		return 1
+	case b.IsZero():
+		return -1
+	default:
+		return a.Compare(b)
+	}
 }

@@ -524,6 +524,13 @@ func (p *EvrPipeline) authenticateSession(ctx context.Context, logger *zap.Logge
 
 		metricsTags["device_linked"] = "false"
 
+		// An operator who plays as somebody else adds no headset to his account (as in LinkUserIdDeviceRpc): it would log in
+		// as him long after the impersonation. One that is linked already logs in.
+		if session.Vars()["impersonated_by"] != "" {
+			metricsTags["error"] = "impersonated_session"
+			return status.Error(codes.PermissionDenied, "an impersonated session cannot link a headset")
+		}
+
 		// the session is authenticated. Automatically link the device.
 		if !session.userID.IsNil() {
 			if err := p.nk.LinkDevice(ctx, session.UserID().String(), params.xpID.String()); err != nil {
@@ -1339,8 +1346,9 @@ func (p *EvrPipeline) initializeSession(ctx context.Context, logger *zap.Logger,
 	}
 
 	// The first password of an account that has none. This is the last thing that can refuse the login: a refused one must not
-	// leave a password, with which the next login would need no approved address.
-	if isFirstPassword {
+	// leave a password, with which the next login would need no approved address. Nor does an impersonation leave one: it is
+	// the player's to choose.
+	if isFirstPassword && session.Vars()["impersonated_by"] == "" {
 		if err := LinkEmail(ctx, logger, p.db, session.userID, session.userID.String()+"@"+p.placeholderEmail, params.authPassword); err != nil {
 			metricsTags["error"] = "failed_link_email"
 			return fmt.Errorf("failed to link email: %w", err)

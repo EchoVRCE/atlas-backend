@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/gofrs/uuid/v5"
@@ -51,8 +52,9 @@ func SetNextMatchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk 
 		return "", runtime.NewError("Authentication required", StatusUnauthenticated)
 	}
 
+	var targetErr error
 	if request.TargetDiscordID != "" {
-		request.TargetUserID, _ = GetUserIDByDiscordID(ctx, db, request.TargetDiscordID)
+		request.TargetUserID, targetErr = GetUserIDByDiscordID(ctx, db, request.TargetDiscordID)
 	}
 
 	if request.TargetUserID == "" {
@@ -74,6 +76,14 @@ func SetNextMatchRPC(ctx context.Context, logger runtime.Logger, db *sql.DB, nk 
 		if !isGlobalOperator {
 			return "", runtime.NewError("You do not have permission to set the next match for another user", StatusPermissionDenied)
 		}
+	}
+
+	// Only now: a caller who may not set it for others is not told which Discord IDs have an account.
+	if errors.Is(targetErr, ErrAccountNotFound) {
+		return "", runtime.NewError("No account is linked to that Discord ID", StatusNotFound)
+	} else if targetErr != nil {
+		logger.WithField("error", targetErr).Error("Failed to find the player by Discord ID")
+		return "", runtime.NewError("Failed to find the player", StatusInternalError)
 	}
 
 	auditGroupID := ""

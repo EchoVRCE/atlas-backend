@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gofrs/uuid/v5"
@@ -67,6 +69,75 @@ func (e ErrMatchmakingNoServersInRegion) Error() string {
 			serverMsg, e.FallbackInfo.RequestedRegionCode, e.FallbackInfo.ClosestRegion, e.FallbackInfo.ClosestLatencyMs)
 	}
 	return "server find failed: No servers available in requested region"
+}
+
+// ErrMatchmakingNoServerFound says why an allocation found no server. LobbyGameServerAllocate returns it inside a
+// ServerFindFailed LobbyError: errors.Is finds ErrMatchmakingNoAvailableServers in it as before, errors.As finds this.
+type ErrMatchmakingNoServerFound struct {
+	Regions      []string // the regions asked, one of which the server had to have; empty when none was required
+	DefaultPool  bool     // the server had to be in the default pool
+	Guilds       int      // the guild groups searched
+	InGuilds     int      // the servers attached to those guild groups
+	InRegion     int      // of those, the ones with a region asked (all when none was required) and in the pool
+	Free         int      // of those, the idle ones
+	OtherRegions []string // some places the guilds' servers are in, as region codes, when none has the region asked
+}
+
+// NoneMatch reports whether no server has the guild and the region. When false, servers have both and none could take
+// the match.
+func (e ErrMatchmakingNoServerFound) NoneMatch() bool {
+	return e.InRegion == 0
+}
+
+// Error is short without a region: the game client is sent 64 bytes of it.
+func (e ErrMatchmakingNoServerFound) Error() string {
+	region := quoteRegionCodes(e.Regions)
+
+	if !e.NoneMatch() {
+		msg := fmt.Sprintf("%d servers match", e.InRegion)
+		if e.InRegion == 1 {
+			msg = "1 server matches"
+		}
+		if region != "" {
+			msg += " the region " + region
+		}
+		msg += " and none is free"
+		if e.Free > 0 {
+			// Idle servers that are excluded, lack the level or refused the match.
+			msg += fmt.Sprintf(" for this match (%d busy)", e.InRegion-e.Free)
+		}
+		return msg
+	}
+
+	server, guilds := "no server", "this guild"
+	if e.DefaultPool {
+		server = "no public server"
+	}
+	if e.Guilds > 1 {
+		guilds = "this guild or to the others you can allocate in"
+	}
+	if region == "" {
+		return fmt.Sprintf("%s is attached to %s", server, guilds)
+	}
+	msg := fmt.Sprintf("%s attached to %s has the region %s", server, guilds, region)
+	if len(e.OtherRegions) > 0 {
+		msg += ". Regions with servers: " + quoteRegionCodes(e.OtherRegions)
+	}
+	return msg
+}
+
+// quoteRegionCodes lists region codes for a message, each in back-quotes. A code can be what a user typed.
+func quoteRegionCodes(codes []string) string {
+	quoted := make([]string, 0, len(codes))
+	for _, code := range codes {
+		if r := []rune(strings.ReplaceAll(code, "`", "")); len(r) > RegionCodeMaxLength {
+			code = string(r[:RegionCodeMaxLength]) + "..."
+		} else {
+			code = string(r)
+		}
+		quoted = append(quoted, "`"+code+"`")
+	}
+	return strings.Join(quoted, ", ")
 }
 
 type MatchmakingTicketParameters struct {
@@ -186,6 +257,7 @@ func (p *EvrPipeline) lobbyMatchMakeWithFallback(ctx context.Context, logger *za
 		currentTicket            string // Only allow one ticket at a time
 		fallbackCount            int    // Number of times the fallback has fired
 		initialFailsafeTimeout   = lobbyParams.FailsafeTimeout
+		waitedForParty           bool // The members had the formation wait to press Find
 	)
 
 	ticketConfig, ok := DefaultMatchmakerTicketConfigs[lobbyParams.Mode]
@@ -208,19 +280,35 @@ func (p *EvrPipeline) lobbyMatchMakeWithFallback(ctx context.Context, logger *za
 
 	// Helper to replace the current ticket with a new one
 	replaceTicket := func(newTicketConfig MatchmakingTicketParameters) error {
+		release, ok := p.takeTicketPlace(logger, session, lobbyParams, lobbyGroup, currentTicket != "")
+		if !ok {
+			// Ticket limit reached - continue waiting, the next renewal asks again
+			return nil
+		}
+		defer release()
+
 		// Remove the existing ticket first to ensure only one ticket at a time
 		if currentTicket != "" {
 			session.matchmaker.Remove([]string{currentTicket})
 			currentTicket = ""
 		}
 
-		ticket, addErr := p.addTicket(ctx, logger, session, lobbyParams, lobbyGroup, newTicketConfig)
-		if addErr != nil {
-			if addErr != ErrMatchmakingTicketLimitReached {
-				return fmt.Errorf("failed to add ticket: %w", addErr)
+		// Members who did not press Find, or whose find has ended, stay in the
+		// party and off its ticket.
+		var absent []string
+		if waitedForParty {
+			for _, member := range lobbyGroup.List() {
+				if sid := member.Presence.ID.SessionID; sid != session.id && session.tracker.GetLocalBySessionIDStreamUserID(sid, lobbyParams.MatchmakingStream(), member.Presence.UserID) == nil {
+					absent = append(absent, sid.String())
+				}
 			}
-			// Ticket limit reached - continue waiting
-			return nil
+		}
+
+		ticket, addErr := p.addTicket(ctx, logger, session, lobbyParams, lobbyGroup, newTicketConfig, absent...)
+		if LobbyErrorIs(addErr, ServerIsLocked) {
+			return addErr // a locked out party member; the client is shown this text
+		} else if addErr != nil {
+			return fmt.Errorf("failed to add ticket: %w", addErr)
 		}
 		if ticket != "" {
 			currentTicket = ticket
@@ -240,6 +328,7 @@ func (p *EvrPipeline) lobbyMatchMakeWithFallback(ctx context.Context, logger *za
 		logger.Info("Tablet party: submitting ticket without the formation wait",
 			zap.String("party_id", lobbyGroup.IDStr()), zap.Int("party_size", lobbyGroup.Size()))
 	} else if lobbyGroup != nil && lobbyGroup.Size() > 1 {
+		waitedForParty = true
 		formationTimeout, formationPollInterval := p.partyFormationTiming()
 		formationTimer := time.NewTimer(formationTimeout)
 		defer formationTimer.Stop()
@@ -258,7 +347,7 @@ func (p *EvrPipeline) lobbyMatchMakeWithFallback(ctx context.Context, logger *za
 		for {
 			select {
 			case <-ctx.Done():
-				return nil // Cancelled during formation (BAC-023)
+				return searchEnd(ctx) // Cancelled during formation (BAC-023), or out of time
 			case <-formationTimer.C:
 				// Formation timeout fired. Submit ticket with whoever
 				// is ready. Members NOT on the matchmaking stream are
@@ -301,7 +390,13 @@ func (p *EvrPipeline) lobbyMatchMakeWithFallback(ctx context.Context, logger *za
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			// The matchmaker took the ticket and the player is being joined:
+			// the join has answered the client.
+			if lc := getMatchLifecycle(session); currentTicket != "" && lc != nil && lc.State() == StateJoining &&
+				len(session.matchmaker.TicketsForPartyOrSessions("", []string{session.id.String()})) == 0 {
+				return nil
+			}
+			return searchEnd(ctx)
 		case <-timeoutTimer.C:
 			logger.Debug("Matchmaking timeout")
 			return ErrMatchmakingTimeout
@@ -358,28 +453,78 @@ func (p *EvrPipeline) lobbyMatchMakeWithFallback(ctx context.Context, logger *za
 	}
 }
 
-// ErrMatchmakingTicketLimitReached is returned when the matchmaking ticket limit for the interval is reached
-var ErrMatchmakingTicketLimitReached = NewLobbyErrorf(BadRequest, "matchmaking ticket limit reached for this interval")
+// ticketInHand is a ticket that is being added or renewed, by its guild and the
+// sessions it is for.
+type ticketInHand struct {
+	groupID  uuid.UUID
+	sessions []uuid.UUID
+}
 
-func (p *EvrPipeline) addTicket(ctx context.Context, logger *zap.Logger, session *sessionWS, lobbyParams *LobbySessionParameters, lobbyGroup *LobbyGroup, ticketConfig MatchmakingTicketParameters) (string, error) {
+// ticketsInHand are all of them. At that moment the matchmaker may hold the
+// ticket (the old one or the new one) or not.
+var ticketsInHand struct {
+	sync.Mutex
+	tickets []*ticketInHand
+}
+
+// takeTicketPlace holds a search's place under max_matchmaking_tickets while its
+// ticket is added or renewed, until release is called. A renewal always has its
+// place. A new ticket has one while the guild's searching players hold fewer
+// tickets than the maximum. It counts tickets, a party's as one, and not the
+// players on the matchmaking stream: those include everybody who still waits for
+// a ticket, so counting them refused everybody once enough were searching. A
+// ticket in hand is one, and its sessions are left out of the matchmaker's count.
+func (p *EvrPipeline) takeTicketPlace(logger *zap.Logger, session *sessionWS, lobbyParams *LobbySessionParameters, lobbyGroup *LobbyGroup, renewal bool) (release func(), ok bool) {
+	mine := &ticketInHand{groupID: lobbyParams.GroupID, sessions: []uuid.UUID{session.id}}
+	if lobbyGroup != nil {
+		for _, member := range lobbyGroup.List() {
+			mine.sessions = append(mine.sessions, member.Presence.ID.SessionID)
+		}
+	}
+	ticketsInHand.Lock()
+	defer ticketsInHand.Unlock()
+
+	if !renewal {
+		maxTickets := ServiceSettings().Matchmaking.MaxMatchmakingTickets
+		if maxTickets <= 0 {
+			maxTickets = 24 // default
+		}
+		inHand, sessionsInHand := 0, make(map[uuid.UUID]bool)
+		for _, ticket := range ticketsInHand.tickets {
+			if ticket.groupID == mine.groupID {
+				inHand++
+				for _, sessionID := range ticket.sessions {
+					sessionsInHand[sessionID] = true
+				}
+			}
+		}
+		var searching []string
+		for _, sessionID := range p.nk.tracker.ListLocalSessionIDByStream(lobbyParams.MatchmakingStream()) {
+			if !sessionsInHand[sessionID] {
+				searching = append(searching, sessionID.String())
+			}
+		}
+		count := len(session.matchmaker.TicketsForPartyOrSessions("", searching)) + inHand
+		if count >= maxTickets {
+			logger.Debug("Matchmaking ticket limit reached, skipping ticket creation",
+				zap.Int("current_count", count),
+				zap.Int("max_tickets", maxTickets))
+			return nil, false
+		}
+	}
+
+	ticketsInHand.tickets = append(ticketsInHand.tickets, mine)
+	return func() {
+		ticketsInHand.Lock()
+		defer ticketsInHand.Unlock()
+		ticketsInHand.tickets = slices.DeleteFunc(ticketsInHand.tickets, func(t *ticketInHand) bool { return t == mine })
+	}, true
+}
+
+// addTicket adds the player's ticket, or the party's when the player leads one. absent are the sessions of party
+// members the ticket does not carry.
+func (p *EvrPipeline) addTicket(ctx context.Context, logger *zap.Logger, session *sessionWS, lobbyParams *LobbySessionParameters, lobbyGroup *LobbyGroup, ticketConfig MatchmakingTicketParameters, absent ...string) (string, error) {
 	var err error
-
-	// Check if we've exceeded the maximum matchmaking tickets for this interval
-	maxTickets := ServiceSettings().Matchmaking.MaxMatchmakingTickets
-	if maxTickets <= 0 {
-		maxTickets = 24 // default
-	}
-
-	stream := lobbyParams.MatchmakingStream()
-	streamCount, err := p.nk.StreamCount(stream.Mode, stream.Subject.String(), stream.Subcontext.String(), stream.Label)
-	if err != nil {
-		logger.Warn("Failed to get matchmaking stream count", zap.Error(err))
-	} else if streamCount >= maxTickets {
-		logger.Debug("Matchmaking ticket limit reached, skipping ticket creation",
-			zap.Int("current_count", streamCount),
-			zap.Int("max_tickets", maxTickets))
-		return "", ErrMatchmakingTicketLimitReached
-	}
 
 	query, stringProps, numericProps := lobbyParams.MatchmakingParameters(&ticketConfig)
 
@@ -421,14 +566,53 @@ func (p *EvrPipeline) addTicket(ctx context.Context, logger *zap.Logger, session
 			return "", fmt.Errorf("non-leader party member cannot submit matchmaking ticket")
 		}
 
-		// Matchmake with the lobby group via the party handler.
-		ticket, otherPresences, err = lobbyGroup.MatchmakerAdd(sessionID, session.pipeline.node, query, minCount, maxCount, countMultiple, stringProps, numericProps)
+		// No ticket carries a player whom a moderator has locked out. Asked at
+		// every ticket: a member can join the party while its leader searches.
+		var presences []*MatchmakerPresence
+		for _, member := range lobbyGroup.List() {
+			if slices.Contains(absent, member.UserPresence.GetSessionId()) {
+				continue
+			}
+			if left := p.moderatorLockoutLeft(ctx, member.UserPresence.GetUserId()); left > 0 {
+				return "", partyLockoutError(left)
+			}
+			presences = append(presences, &MatchmakerPresence{
+				UserId:    member.UserPresence.GetUserId(),
+				SessionId: member.UserPresence.GetSessionId(),
+				Username:  member.UserPresence.GetUsername(),
+				Node:      member.PresenceID.Node,
+				SessionID: member.PresenceID.SessionID,
+			})
+		}
+
+		// A player is on one ticket at a time. A member whom the party released
+		// to search alone (lobbyFind) comes back to it with this ticket.
+		for _, presence := range presences {
+			if memberSID := presence.SessionId; memberSID != sessionID {
+				if err := session.matchmaker.RemoveSessionAll(memberSID); err != nil {
+					logger.Warn("Failed to remove a party member's own tickets", zap.String("member_sid", memberSID), zap.Error(err))
+				}
+			}
+		}
+
+		if len(absent) == 0 || ServiceSettings().Matchmaking.DisableMatchmaker {
+			// Matchmake with the lobby group via the party handler.
+			ticket, otherPresences, err = lobbyGroup.MatchmakerAdd(sessionID, session.pipeline.node, query, minCount, maxCount, countMultiple, stringProps, numericProps)
+		} else {
+			// The party handler puts every member on the ticket.
+			ticket, _, err = session.matchmaker.Add(ctx, presences, "", lobbyGroup.IDStr(), query, minCount, maxCount, countMultiple, stringProps, numericProps)
+		}
 		if err != nil {
 			return "", fmt.Errorf("failed to add party matchmaker ticket: %w", err)
 		}
 
 	} else {
-		// This is a solo matchmaker.
+		// This is a solo matchmaker. A member released from the party's follow
+		// path adds no ticket while the party's still carries them.
+		if len(session.matchmaker.TicketsForPartyOrSessions("", []string{sessionID})) > 0 {
+			logger.Debug("Already on a matchmaking ticket, not adding another", zap.String("sid", sessionID))
+			return "", nil
+		}
 		presences := []*MatchmakerPresence{
 			{
 				UserId:    session.UserID().String(),

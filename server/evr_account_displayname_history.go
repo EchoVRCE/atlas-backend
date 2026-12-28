@@ -325,87 +325,79 @@ func DisplayNameHistoryUpdate(ctx context.Context, nk runtime.NakamaModule, user
 	return nil
 }
 
+// DisplayNameCacheRegexSearch finds players by a pattern that one of their names matches as a whole. It looks at no more
+// than 100 players.
 func DisplayNameCacheRegexSearch(ctx context.Context, nk runtime.NakamaModule, pattern string, limit int) ([]DisplayNameSearchResult, error) {
 	if _, err := regexp.Compile(pattern); err != nil {
 		return nil, fmt.Errorf("invalid regex pattern: %w", err)
 	}
 	query := fmt.Sprintf(`+value.cache:/%s/`, pattern)
 
-	// Perform the storage list operation
-	var err error
-	var result *api.StorageObjects
-	cursor := ""
+	// The first page only, most recently changed first: a pattern that half the players match must not read them all.
+	result, _, err := nk.StorageIndexList(ctx, SystemUserID, DisplayNameHistoryCacheIndex, query, 100, []string{"-update_time"}, "")
+	if err != nil {
+		return nil, fmt.Errorf("error listing display name history: %w", err)
+	}
 
 	results := make([]DisplayNameSearchResult, 0, limit)
 	seen := make(map[string]struct{}) // Track userID+displayName combinations to avoid duplicates
 
-	for {
-		result, cursor, err = nk.StorageIndexList(ctx, SystemUserID, DisplayNameHistoryCacheIndex, query, 100, nil, cursor)
-		if err != nil {
-			return nil, fmt.Errorf("error listing display name history: %w", err)
+	for _, obj := range result.Objects {
+		history := &DisplayNameHistory{}
+		if err := json.Unmarshal([]byte(obj.Value), history); err != nil {
+			return nil, fmt.Errorf("error unmarshalling display name history: %w", err)
 		}
 
-		for _, obj := range result.Objects {
-			history := &DisplayNameHistory{}
-			if err := json.Unmarshal([]byte(obj.Value), history); err != nil {
-				return nil, fmt.Errorf("error unmarshalling display name history: %w", err)
+		userID := obj.UserId
+		username := history.Username
+
+		// Check for username exact match
+		if strings.ToLower(username) == pattern {
+			key := userID + ":" + username
+			if _, exists := seen[key]; !exists {
+				seen[key] = struct{}{}
+				results = append(results, DisplayNameSearchResult{
+					UserID:      userID,
+					Username:    username,
+					DisplayName: username,
+					GroupID:     "",
+					UpdatedAt:   time.Time{}, // Zero time indicates reserved/exact match
+				})
 			}
+		}
 
-			userID := obj.UserId
-			username := history.Username
-
-			// Check for username exact match
-			if strings.ToLower(username) == pattern {
-				key := userID + ":" + username
+		// Check reserved names for exact matches
+		for _, name := range history.Reserved {
+			if strings.ToLower(name) == pattern {
+				key := userID + ":" + name
 				if _, exists := seen[key]; !exists {
 					seen[key] = struct{}{}
 					results = append(results, DisplayNameSearchResult{
 						UserID:      userID,
 						Username:    username,
-						DisplayName: username,
+						DisplayName: name,
 						GroupID:     "",
-						UpdatedAt:   time.Time{}, // Zero time indicates reserved/exact match
+						UpdatedAt:   time.Time{},
 					})
-				}
-			}
-
-			// Check reserved names for exact matches
-			for _, name := range history.Reserved {
-				if strings.ToLower(name) == pattern {
-					key := userID + ":" + name
-					if _, exists := seen[key]; !exists {
-						seen[key] = struct{}{}
-						results = append(results, DisplayNameSearchResult{
-							UserID:      userID,
-							Username:    username,
-							DisplayName: name,
-							GroupID:     "",
-							UpdatedAt:   time.Time{},
-						})
-					}
-				}
-			}
-
-			// Add historical display names
-			for groupID, entries := range history.Histories {
-				for displayName, updatedAt := range entries {
-					key := userID + ":" + displayName
-					if _, exists := seen[key]; !exists {
-						seen[key] = struct{}{}
-						results = append(results, DisplayNameSearchResult{
-							UserID:      userID,
-							Username:    username,
-							DisplayName: displayName,
-							GroupID:     groupID,
-							UpdatedAt:   updatedAt,
-						})
-					}
 				}
 			}
 		}
 
-		if cursor == "" {
-			break
+		// Add historical display names
+		for groupID, entries := range history.Histories {
+			for displayName, updatedAt := range entries {
+				key := userID + ":" + displayName
+				if _, exists := seen[key]; !exists {
+					seen[key] = struct{}{}
+					results = append(results, DisplayNameSearchResult{
+						UserID:      userID,
+						Username:    username,
+						DisplayName: displayName,
+						GroupID:     groupID,
+						UpdatedAt:   updatedAt,
+					})
+				}
+			}
 		}
 	}
 

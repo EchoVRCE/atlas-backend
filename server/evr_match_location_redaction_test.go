@@ -251,8 +251,8 @@ func TestFilterMatchForUser_NoPlayerLocationWithoutPrivateDataAccess(t *testing.
 	}
 	assertNoPlayerLocation(t, "filterMatchForUser host", got.GetLabel().GetValue())
 
-	// Only players are narrowed: the server's own location is still in the label.
-	for _, want := range []string{testLocServerGeoHash, testLocServerCity, testLocServerRegion} {
+	// Of the server, the city, the region and the country are still in the label.
+	for _, want := range []string{testLocServerCity, testLocServerRegion, testLocServerCountry} {
 		if !strings.Contains(got.GetLabel().GetValue(), want) {
 			t.Errorf("server field %q was removed from the host's label", want)
 		}

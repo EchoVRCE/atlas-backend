@@ -692,6 +692,11 @@ func (b *PostMatchmakerBackfill) GetBackfillMatches(ctx context.Context, groupID
 			openSlots[evr.TeamOrange] = orangeOpen
 			teamCounts[evr.TeamBlue] = m.State.RoleCount(evr.TeamBlue)
 			teamCounts[evr.TeamOrange] = m.State.RoleCount(evr.TeamOrange)
+			if m.State.keepsSeats() {
+				// The player of a kept seat is playing, maybe to the end of the match.
+				teamCounts[evr.TeamBlue] = m.State.CommittedRoleCount(evr.TeamBlue)
+				teamCounts[evr.TeamOrange] = m.State.CommittedRoleCount(evr.TeamOrange)
+			}
 		}
 
 		// Skip matches with no open slots

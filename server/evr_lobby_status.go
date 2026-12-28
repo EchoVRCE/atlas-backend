@@ -1,9 +1,13 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
+	"time"
 
+	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/rtapi"
 	"go.uber.org/zap"
 )
@@ -30,6 +34,50 @@ func (d MatchmakingStreamData) String() string {
 
 type GuildLobbyLabel struct {
 	GroupID string `json:"group_id"`
+}
+
+// activeFind is a find in progress.
+type activeFind struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+var activeFinds = struct {
+	sync.Mutex
+	bySession map[uuid.UUID]*activeFind
+}{bySession: make(map[uuid.UUID]*activeFind)}
+
+// beginFind makes this find the session's only one: a find still in progress is
+// cancelled, and has ended, when it returns. Two finds of one session hold a
+// ticket each, and both tickets can be put into one match. The find runs on the
+// returned context and calls end when everything else of it is done.
+func beginFind(ctx context.Context, logger *zap.Logger, sessionID uuid.UUID) (findCtx context.Context, end func()) {
+	findCtx, cancel := context.WithCancel(ctx)
+	find := &activeFind{cancel: cancel, done: make(chan struct{})}
+
+	activeFinds.Lock()
+	previous := activeFinds.bySession[sessionID]
+	activeFinds.bySession[sessionID] = find
+	activeFinds.Unlock()
+
+	if previous != nil {
+		previous.cancel()
+		select {
+		case <-previous.done:
+		case <-time.After(5 * time.Second):
+			logger.Warn("The session's previous find has not ended, going on without waiting for it", zap.String("sid", sessionID.String()))
+		}
+	}
+
+	return findCtx, func() {
+		cancel()
+		activeFinds.Lock()
+		if activeFinds.bySession[sessionID] == find {
+			delete(activeFinds.bySession, sessionID)
+		}
+		activeFinds.Unlock()
+		close(find.done)
+	}
 }
 
 func JoinMatchmakingStream(logger *zap.Logger, s *sessionWS, lobbyParams *LobbySessionParameters) error {

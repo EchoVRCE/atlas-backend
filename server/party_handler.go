@@ -122,8 +122,9 @@ const (
 // (owner, 2026-10-30: any party change cancels it, so no ticket outlives the party it was built for).
 // It removes every ticket that names a current member, a member the change added or took away
 // (changed), or the party itself, whether the party filed it or the member filed it alone, and the
-// members queue again as the party they are now. It does nothing, and logs nothing, when there is
-// nothing to cancel. Call it with the handler unlocked.
+// members queue again as the party they are now: the leader's matchmaking loop is told to file the new
+// ticket at once. It does nothing, and logs nothing, when there is nothing to cancel. Call it with the
+// handler unlocked and the change made.
 func (p *PartyHandler) cancelMatchmakingOnPartyChange(change string, changed ...*Presence) {
 	sessionIDs := make([]string, 0, 4+len(changed))
 	for _, member := range p.members.List() {
@@ -143,9 +144,26 @@ func (p *PartyHandler) cancelMatchmakingOnPartyChange(change string, changed ...
 		zap.String("change", change),
 		zap.Int("tickets_removed", len(tickets)),
 		zap.Strings("tickets", tickets))
+
+	// Not when the leader changed or the party ended: the loop that searches is the old leader's, and this
+	// party's ticket is not theirs to file any more.
+	switch change {
+	case partyChangeJoin, partyChangeLeave, partyChangeRemove:
+		select {
+		case p.ticketRebuildCh <- struct{}{}:
+		default: // already signalled
+		}
+	}
 }
 
 func (p *PartyHandler) JoinRequest(presence *Presence) (bool, error) {
+	return p.JoinInvited(presence, "")
+}
+
+// JoinInvited is the join request of a player who accepts an invite of the user inviterID ("" for no
+// invite). A locked party queues its joins for the leader's approval; the leader's own invite is that
+// approval, so it admits at once.
+func (p *PartyHandler) JoinInvited(presence *Presence, inviterID string) (bool, error) {
 	p.Lock()
 	if p.stopped {
 		p.Unlock()
@@ -186,8 +204,12 @@ func (p *PartyHandler) JoinRequest(presence *Presence) (bool, error) {
 		return false, runtime.ErrPartyFull
 	}
 	// Check if party is open, and therefore automatically accepts join requests.
-	if p.Open {
+	if p.Open || (inviterID != "" && p.leader != nil && p.leader.UserPresence.GetUserId() == inviterID) {
 		_, err := p.members.Join([]*Presence{presence})
+		if err == nil {
+			// A request of theirs that was waiting for the leader is answered by this.
+			p.joinRequests = slices.DeleteFunc(p.joinRequests, func(r *PartyJoinRequest) bool { return r.Presence.UserID == presence.UserID })
+		}
 		p.Unlock()
 		if err != nil {
 			return false, err
@@ -475,6 +497,23 @@ func (p *PartyHandler) Leave(presences []*Presence) {
 	p.cancelMatchmakingOnPartyChange(change, presences...)
 }
 
+// SetOpen unlocks (true) or locks (false) the party.
+func (p *PartyHandler) SetOpen(sessionID, node string, open bool) error {
+	p.Lock()
+	defer p.Unlock()
+	if p.stopped {
+		return runtime.ErrPartyClosed
+	}
+
+	// Only the party leader may lock or unlock the party.
+	if p.leader == nil || p.leader.PresenceID.SessionID.String() != sessionID || p.leader.PresenceID.Node != node {
+		return runtime.ErrPartyNotLeader
+	}
+
+	p.Open = open
+	return nil
+}
+
 func (p *PartyHandler) Promote(sessionID, node string, presence *rtapi.UserPresence) error {
 	p.Lock()
 	if p.stopped {
@@ -641,9 +680,9 @@ func (p *PartyHandler) Remove(sessionID, node string, presence *rtapi.UserPresen
 		return runtime.ErrPartyNotMember
 	}
 
-	p.cancelMatchmakingOnPartyChange(partyChangeRemove, removeMember.Presence)
-
 	p.members.Leave([]*Presence{removeMember.Presence})
+
+	p.cancelMatchmakingOnPartyChange(partyChangeRemove, removeMember.Presence)
 
 	// Remove the presence from the party stream, which will trigger the Leave() hook above.
 	err := p.streamManager.UserLeave(p.Stream, removeMember.Presence.UserID, removeMember.PresenceID.SessionID)

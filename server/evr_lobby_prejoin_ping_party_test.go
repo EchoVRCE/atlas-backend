@@ -195,6 +195,10 @@ func TestValidatePreJoinPing_FailureAttribution(t *testing.T) {
 		require.True(t, ok, "the outgoing message must be a LobbySessionFailure v4")
 		assert.NotEqual(t, evr.LobbySessionFailure_InternalError, msg.ErrorCode, "the player must not be told internal error")
 		assert.Contains(t, msg.Message, "party", "the outgoing message must say it is the party")
+		for _, text := range []string{err.Error(), msg.Message} {
+			assert.NotContains(t, text, w.endpoint.GetExternalIP(), "the player must not be told the server's address")
+			assert.NotContains(t, text, w.endpoint.InternalIP.String(), "the player must not be told the server's address")
+		}
 	})
 
 	t.Run("the player themself silent: coded, plain message, never internal error", func(t *testing.T) {
